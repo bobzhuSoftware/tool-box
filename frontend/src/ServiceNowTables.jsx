@@ -8,9 +8,13 @@ import { moveAxis } from './tableMove'
 import ActionMenu from './SnActionMenu'
 import ServiceNowMigrate from './ServiceNowMigrate'
 import SumPicker from './SnSumPicker'
+import ServiceNowExclusions from './ServiceNowExclusions'
+import ServiceNowExclusionReview from './ServiceNowExclusionReview'
+import useSnExclusions from './useSnExclusions'
 import {
   emptyCounts, countsKey, loadCounts, cellKey, removeIndex, removeSumIndex,
   urlProblem, shortError, sourceSuffix, UNCONFIRMED_HINT, formatUpdated,
+  overrideMap, effectiveCount, exclusionTitle,
 } from './serviceNowUtils'
 import './ServiceNowTables.css'
 
@@ -36,6 +40,20 @@ function ServiceNowTables({ token, onAuthError }) {
   const { progressLog, logContainerRef, addLog, loading, streamSSE } = useSSEStream()
   const linksStore = useSnLinks(token, onAuthError)
   const { links: savedLinks, loaded: linksLoaded, loadError: linksError } = linksStore
+  const exclusions = useSnExclusions(linksStore.api)
+  const overrides = useMemo(() => overrideMap(exclusions.config.overrides), [exclusions.config.overrides])
+  const [review, setReview] = useState(null) // { urls, title } while the customer exclusion review is open
+  // The classified records of the review's lists, merged (a formula cell can add up several lists).
+  const reviewValue = useMemo(() => {
+    const parts = (review?.urls || []).map((u) => counts.values[u]).filter((v) => v?.items)
+    if (!parts.length) return null
+    return {
+      count: parts.reduce((n, v) => n + v.count, 0),
+      total: parts.reduce((n, v) => n + v.total, 0),
+      items: parts.flatMap((v) => v.items),
+      note: parts.map((v) => v.note).filter(Boolean).join('；'),
+    }
+  }, [review, counts])
 
   const saver = useRef({ timer: null, latest: null, running: false })
   const wrapRef = useRef(null)
@@ -611,11 +629,14 @@ function ServiceNowTables({ token, onAuthError }) {
               })
             }
             if (event.type === 'result') {
-              const { url, count, error, source, unconfirmed } = event.data
+              const { url, count, error, source, unconfirmed, exclusion, note, total, items } = event.data
               setPending((prev) => { const n = new Set(prev); n.delete(url); return n })
               setCounts((prev) => {
                 const next = {
-                  values: { ...prev.values, [url]: error ? { error } : { count, source, unconfirmed: !!unconfirmed } },
+                  values: {
+                    ...prev.values,
+                    [url]: error ? { error } : { count, source, unconfirmed: !!unconfirmed, exclusion, note, total, items },
+                  },
                   at: new Date().toISOString(),
                 }
                 latestCounts.current = next
@@ -665,25 +686,34 @@ function ServiceNowTables({ token, onAuthError }) {
     const { total, missing } = evaluateFormula(f.parsed.ast, (key) => {
       const v = counts.values[f.vars[key].url]
       if (!v || v.error) { failures[key] = v?.error || '尚未读取'; return null }
-      if (v.unconfirmed) unconfirmed.push(f.vars[key].alias)
-      return v.count
+      if (v.unconfirmed || v.exclusion === 'skipped') unconfirmed.push({ alias: f.vars[key].alias, why: v.exclusion === 'skipped' ? v.note : UNCONFIRMED_HINT })
+      return effectiveCount(v, overrides)
     })
     const expr = raw.trim()
     const missingDetail = missing.map((a) => `[${a}]：${failures[a.toLowerCase()]}`).join('\n')
-    const unconfirmedDetail = unconfirmed.length ? `${UNCONFIRMED_HINT}：${unconfirmed.map((a) => `[${a}]`).join('、')}` : ''
+    const unconfirmedDetail = unconfirmed.map((u) => `[${u.alias}] ⚠ ${u.why}`).join('\n')
+    // Lists read with the customer exclusion: their records can be reviewed from the formula cell too.
+    const reviewUrls = [...new Set(entries.map(([, v]) => v.url).filter((u) => counts.values[u]?.items))]
+    const excludedCount = reviewUrls.length
+      ? reviewUrls.reduce((n, u) => n + counts.values[u].total - effectiveCount(counts.values[u], overrides), 0)
+      : null
+    const extra = { reviewUrls, excludedCount }
     if (missing.length === entries.length && entries.length) {
       return { kind: 'none', text: '—', title: `${expr}\n没有数据：\n${missingDetail}` }
     }
     if (missing.length) {
       const detail = [`结果不完整，缺少：\n${missingDetail}`, unconfirmedDetail].filter(Boolean).join('\n')
-      return { kind: 'partial', text: `${total} ⚠`, title: `${expr}\n${detail}` }
+      return { kind: 'partial', text: `${total} ⚠`, title: `${expr}\n${detail}`, ...extra }
     }
     const values = entries
-      .map(([, v]) => `[${v.alias}] = ${counts.values[v.url].count}${sourceSuffix(counts.values[v.url].source)}`)
+      .map(([, v]) => {
+        const cv = counts.values[v.url]
+        return `[${v.alias}] = ${effectiveCount(cv, overrides)}${sourceSuffix(cv.source)}${cv.items ? `（${exclusionTitle(cv, overrides)}）` : ''}`
+      })
       .join('\n')
     const title = [expr, values, unconfirmedDetail].filter(Boolean).join('\n')
-    if (unconfirmed.length) return { kind: 'unconfirmed', text: `${total} ⚠`, value: total, title }
-    return { kind: 'count', text: String(total), value: total, title }
+    if (unconfirmed.length) return { kind: 'unconfirmed', text: `${total} ⚠`, value: total, title, ...extra }
+    return { kind: 'count', text: String(total), value: total, title, ...extra }
   }
 
   // `raw` is the stored cell value; returns what to show and, for counts, the URL to open.
@@ -697,9 +727,24 @@ function ServiceNowTables({ token, onAuthError }) {
     const v = counts.values[url]
     if (!v) return { kind: 'none', text: '—', url }
     if (v.error) return { kind: 'error', text: v.error }
+    if (v.exclusion === 'skipped') return { kind: 'unconfirmed', text: `${v.count} ⚠`, value: v.count, url, title: `⚠ ${v.note}` }
     if (v.unconfirmed) return { kind: 'unconfirmed', text: `${v.count} ⚠`, value: v.count, url, title: UNCONFIRMED_HINT }
-    return { kind: 'count', text: String(v.count), value: v.count, url, title: `数据来源${sourceSuffix(v.source) || '：未知'}` }
+    const count = effectiveCount(v, overrides)
+    const title = `数据来源${sourceSuffix(v.source) || '：未知'}${v.items ? `\n${exclusionTitle(v, overrides)}` : ''}`
+    return { kind: 'count', text: String(count), value: count, url, title, reviewUrls: v.items ? [url] : [], excludedCount: v.items ? v.total - count : null }
   }
+
+  // `−N` next to a number read with the customer exclusion; opens the review of that cell's lists.
+  const exclusionBadge = (info, title) =>
+    info.reviewUrls?.length > 0 && info.excludedCount != null ? (
+      <button
+        className="sn-ex-badge"
+        onClick={() => setReview({ urls: info.reviewUrls, title })}
+        title="复核被排除的客户：点击查看明细，可以逐条纠正"
+      >
+        −{info.excludedCount}
+      </button>
+    ) : null
 
   // Total cell for (r, c), or null for an ordinary cell. The crossing of a total row and total
   // column is left blank. Incomplete totals keep the partial sum with a ⚠ marker (`partial`).
@@ -1038,17 +1083,25 @@ function ServiceNowTables({ token, onAuthError }) {
                                 onChange={(v) => setCellUrl(r, c, v)}
                               />
                             ) : (info.kind === 'count' || info.kind === 'unconfirmed') && info.url ? (
-                              <a
-                                href={info.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                title={`在 ServiceNow 中打开\n${info.title}`}
-                              >
-                                {info.text}
-                              </a>
+                              <>
+                                <a
+                                  href={info.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  title={`在 ServiceNow 中打开\n${info.title}`}
+                                >
+                                  {info.text}
+                                </a>
+                                {exclusionBadge(info, `${row} · ${table.cols[c]}`)}
+                              </>
                             ) : info.kind === 'error' ? (
                               <span title={info.text}>⚠ {shortError(info.text)}</span>
-                            ) : <span title={info.title}>{info.text}</span>}
+                            ) : (
+                              <>
+                                <span title={info.title}>{info.text}</span>
+                                {exclusionBadge(info, `${row} · ${table.cols[c]}`)}
+                              </>
+                            )}
                           </td>
                         )
                       })}
@@ -1059,9 +1112,21 @@ function ServiceNowTables({ token, onAuthError }) {
             </div>
           </>
         )}
+
+        <ServiceNowExclusions store={exclusions} />
       </div>
 
       <ServiceNowLinks key={linksKey} store={linksStore} usageCount={linkUsage} />
+
+      {review && reviewValue && (
+        <ServiceNowExclusionReview
+          title={review.title}
+          value={reviewValue}
+          overrides={overrides}
+          onOverride={exclusions.setOverride}
+          onClose={() => setReview(null)}
+        />
+      )}
 
       {migrate && (
         <ServiceNowMigrate

@@ -26,6 +26,11 @@
 - **编辑内容**：只作用于当前表格，可改表格标题、行名、列名和各格列表 URL（格式不对会标红，刷新时跳过）。没有“保存”按钮，改动停止输入约 0.6 秒后自动保存，工具栏显示保存状态，失败可点击重试。切换表格或点刷新会退出编辑态。
 - **表格管理**：标签旁的 `⋯` 菜单（重命名、复制一份、删除），双击标签也可重命名；新建表格先输入名称（默认自动编号，如“新表格 2”），默认 2×2，直接进入编辑。删除含链接的行或列会先确认。
 - **常用链接**：登录身份栏下面一条默认折叠的收藏列表（`🔖 常用链接 (N)`），按软件用户保存（key `servicenow_links`），每条有名称、链接、备注和可选的缩写。可打开、复制、编辑、删除。
+- **排除客户**：表格下方的折叠栏 `🚫 排除客户 (N)`，按软件用户保存（key `servicenow_exclusions`：开关、名单、人工修正），默认预置 Focus / Tech 两份客户名单共 39 个。刷新时对**所有**单元格生效：先用原条件的 REST 计数，再通过 table 接口取回记录（编号 + short description），取 short description 以 `_` 分隔的**第二段**作为客户，包含名单里任一名字（不区分大小写）就排除，数字 = 保留的条数。名字 ≤4 个字符（HP、Dell…）要求是独立的词，更长的名字出现即命中。第二段不存在的记录保留。
+  - 数字旁的 `−N` 打开复核列表：「已排除」「已保留」两页，客户段高亮，勾选「误筛，恢复计入」/「漏筛，强制排除」按 ticket 编号保存人工修正（保留 90 天），数字立即更新，下次刷新仍然有效。
+  - 数字来自页面读取（REST 读不到的条件，如 `sys_tags`）、记录数超过 5000、或读到的记录少于统计数时，无法排除：显示原数字加 ⚠ 并说明原因，不参与合计。
+  - 栏里的「试一试」可以粘贴 short description，按文本框里的名单（未保存也行）看结果，不需要连接 ServiceNow。
+  - 匹配逻辑在 `app/core/sn_exclusions.py`，测试 `test_sn_exclusions.py`。导入/导出（迁移）暂不包含排除名单。
 - **单元格引用与公式**：编辑内容时，单元格可以填普通 URL，也可以引用常用链接：输入 `=` 开头的公式 `=[PB]+[PR]`（`[缩写]` 是链接上设置的缩写，支持加法、括号、整数），或用 🔖 按钮整格引用某条链接。设计见 [link-references.md](link-references.md)。
 - **组合条件**：常用链接里的「组合」可以把几条链接的筛选条件勾选后重组成新链接，经典或 simplelist 格式任选，见 [condition-composer.md](condition-composer.md)。
 - **导入 / 导出（迁移）**：标签栏的「⇅ 迁移」可把统计表、常用链接、条件库导出成一个 JSON 文件，在另一台电脑上导入（也可直接把文件拖进页面），说明见 [migrate.md](migrate.md)。
@@ -37,7 +42,7 @@
 
 ```
 python servicenow_worker.py count <url> [<url> ...]
-python servicenow_worker.py count --file <json 列表>   # 后端使用
+python servicenow_worker.py count --file <json 列表，或 {"urls": [...], "exclusion_terms": [...]}>   # 后端使用
 python servicenow_worker.py login                        # 只登录并读取身份
 ```
 
@@ -47,7 +52,7 @@ stdout：
 
 - `STATUS:<文本>`：进度。
 - `STAGE:check|window|working`：阶段标记，后端转成 SSE `stage` 事件。`check` 是用已保存的登录静默检查，`window` 是需要用户在弹出的 Edge 窗口里登录，`working` 是已登录。前端只在 `window` 阶段显示“请在 Edge 窗口中登录”的提示。
-- `RESULT:{url,count,source[,unconfirmed][,error]}`：每个 URL 一条；`count` 为 `null` 表示该格失败，`source` 为 `rest` 或 `dom`；`unconfirmed` 为 `true` 表示 REST 返回 0 而页面没能确认。
+- `RESULT:{url,count,source[,unconfirmed][,error]}`：每个 URL 一条；`count` 为 `null` 表示该格失败，`source` 为 `rest` 或 `dom`；`unconfirmed` 为 `true` 表示 REST 返回 0 而页面没能确认。带排除名单时还有 `exclusion`（`applied`/`skipped`）、`note`、`total`（排除前条数）、`items`（`[{number, short_description, customer, matched, excluded}]`，最多 1000 条），此时 `count` 是保留的条数。
 - `IDENTITY:{user_name,display_name}`：当前会话登录的用户。
 - `DONE:{...}`：结束。`ERROR:<文本>`：整体失败。
 
@@ -56,6 +61,7 @@ stdout：
 表格：
 
 - `GET/POST /api/servicenow/config`：读取/保存表格定义。
+- `GET/POST /api/servicenow/exclusions`：读取/保存排除客户 `{enabled, terms, overrides:[{number, action: keep|exclude, at}]}`；`POST /api/servicenow/exclusions/test {terms, samples}`：只做匹配，不连 ServiceNow。
 
 常用链接：
 

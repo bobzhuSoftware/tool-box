@@ -18,6 +18,7 @@ from .accounts import (
     _account_dir, _load_accounts, _migrate_legacy_session, _require_account, _save_accounts,
 )
 from .common import _DEFAULT_ACCOUNT_ID, _HOST_PROBLEM, _MAX_URLS, _REPO_ROOT, _is_servicenow_url, _run_lock
+from .exclusions import load_active_terms
 
 router = APIRouter()
 
@@ -44,10 +45,10 @@ def _kill_tree(pid: int) -> None:
 
 
 def _stream_worker(
-    user: User, acc_id: str, worker_args: list[str], urls: list | None = None, on_result=None
+    user: User, acc_id: str, worker_args: list[str], urls: list | dict | None = None, on_result=None
 ):
     """Spawn servicenow_worker.py for one identity and stream its output as SSE (caller holds no lock).
-    `urls` is the JSON input handed to the worker with --file; `on_result(data)` sees every RESULT on the server."""
+    `urls` is the JSON input handed to the worker with --file (a list, or a dict for `count`); `on_result(data)` sees every RESULT on the server."""
     import subprocess as _sp
     import sys as _sys
 
@@ -177,7 +178,10 @@ async def run_stream(req: SnRunRequest, user: User = Depends(require_user)):
 
     state = _load_accounts(user.id)
     acc = _require_account(state, req.account or state.selected)
-    return _stream_worker(user, acc.id, ["count"], urls=urls)
+    return _stream_worker(
+        user, acc.id, ["count"],
+        urls={"urls": urls, "exclusion_terms": load_active_terms(user.id)},
+    )
 
 
 @router.post("/api/servicenow/accounts/{acc_id}/login/stream")

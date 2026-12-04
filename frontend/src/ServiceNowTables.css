@@ -33,6 +33,21 @@
 .sn-cell-warn, .sn-cell-warn a { color: #b45309; }
 .sn-sum-cell { font-weight: 700 !important; background: #f3f4f6; }
 
+/* Customer exclusion */
+.sn-ex-badge { margin-left: 0.4rem; padding: 0 0.35rem; border: 1px solid #c7d2fe; border-radius: 10px; background: #eef2ff; color: #3730a3; font-size: 0.72rem; line-height: 1.3; cursor: pointer; }
+.sn-ex-badge:hover { background: #e0e7ff; }
+.sn-ex { margin-top: 1rem; }
+.sn-ex-panel { display: flex; flex-direction: column; gap: 0.6rem; margin-top: 0.6rem; }
+.sn-ex-enable { display: flex; align-items: center; gap: 0.4rem; font-size: 0.9rem; cursor: pointer; }
+.sn-ex-terms, .sn-ex-test textarea { box-sizing: border-box; width: 100%; padding: 0.4rem 0.5rem; font-family: monospace; font-size: 0.85rem; }
+.sn-ex-test { display: flex; flex-direction: column; gap: 0.4rem; padding-top: 0.6rem; border-top: 1px solid #eee; }
+.sn-ex-table { width: 100%; border-collapse: collapse; margin: 0.6rem 0; font-size: 0.85rem; }
+.sn-ex-table th, .sn-ex-table td { padding: 0.3rem 0.5rem; border-bottom: 1px solid #eee; text-align: left; vertical-align: top; }
+.sn-ex-table th { color: #555; font-weight: 600; white-space: nowrap; }
+.sn-ex-number { white-space: nowrap; font-family: monospace; }
+.sn-ex-customer { padding: 0 0.15rem; border-radius: 3px; background: #fde68a; color: inherit; }
+.sn-ex-changed { background: #fffbeb; }
+
 /* Edit mode: fixed column widths and top alignment so header/cell inputs line up whatever the content. */
 .sn-editing th, .sn-editing td { padding: 0.35rem 0.6rem; vertical-align: top; }
 .sn-editing th:first-child { width: 16rem; min-width: 16rem; }

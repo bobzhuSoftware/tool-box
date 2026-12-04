@@ -6,7 +6,7 @@ session is then reused) and returns the record count of each list.
 
 Usage:
     python servicenow_worker.py count <url> [<url> ...]
-    python servicenow_worker.py count --file <json file with a list of urls>
+    python servicenow_worker.py count --file <json file: a list of urls, or {"urls", "exclusion_terms"}>
     python servicenow_worker.py resolve --file <json file with a list of saved-list urls>
     python servicenow_worker.py names --file <json file with [{"table", "targets": {field: [values]}}]>
     python servicenow_worker.py login
@@ -20,7 +20,10 @@ Progress is written to stdout as:
     STAGE:check|window|working             (check: silent check of the saved login; window: user must
                                             sign in in the visible Edge window; working: signed in)
     RESULT:{"url","count","source"[,"unconfirmed"]}   (count: one per URL, as soon as it is read;
-                                            unconfirmed: REST said 0 and the page could not confirm it)
+                                            unconfirmed: REST said 0 and the page could not confirm it;
+                                            with exclusion_terms also exclusion "applied"|"skipped", note,
+                                            total (before exclusion) and items [{number, short_description,
+                                            customer, matched, excluded}], count being the kept records)
     RESULT:{"url","table","query","title","resolved_url"} or {"url","error"}   (resolve: one per URL)
     RESULT:{"kind":"names","table","fields","values"}   (names; resolve also sends it for the ids it found)
     IDENTITY:{"user_name","display_name"}  (who the session is logged in as)
@@ -42,7 +45,7 @@ sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="repla
 from browser_utils import (  # noqa: E402
     _robust_copy, ensure_automation_profile, get_automation_user_data_dir,
 )
-from app.core import sn_query  # noqa: E402
+from app.core import sn_exclusions, sn_query  # noqa: E402
 
 LOGIN_WAIT_SECS = 300
 HEADLESS_SSO_SECS = 30
@@ -85,6 +88,20 @@ _JS_STATS = """async ({table, query, token}) => {
     const headers = {'Accept': 'application/json'};
     if (token) headers['X-UserToken'] = token;
     const r = await fetch(`/api/now/stats/${table}?${qs.toString()}`, {headers, credentials: 'same-origin'});
+    const text = await r.text();
+    return {status: r.status, text};
+}"""
+
+# One page of records (number + short description) for the customer exclusion.
+_JS_RECORDS = """async ({table, query, token, offset, limit}) => {
+    const qs = new URLSearchParams({
+        sysparm_fields: 'number,short_description', sysparm_limit: String(limit),
+        sysparm_offset: String(offset), sysparm_exclude_reference_link: 'true',
+    });
+    qs.set('sysparm_query', query ? `${query}^ORDERBYnumber` : 'ORDERBYnumber');
+    const headers = {'Accept': 'application/json'};
+    if (token) headers['X-UserToken'] = token;
+    const r = await fetch(`/api/now/table/${table}?${qs.toString()}`, {headers, credentials: 'same-origin'});
     const text = await r.text();
     return {status: r.status, text};
 }"""
@@ -505,7 +522,55 @@ async def _rest_count_fast(page, token, info: dict):
         return None
 
 
-async def cmd_count(urls: list[str]) -> None:
+_RECORD_PAGE = 500
+_MAX_RECORDS = 5000
+
+
+async def _fetch_records(page, token, info: dict, expected: int):
+    """All (number, short_description) records of the list through the table API; (records, None) or
+    (None, reason). Fails when fewer records come back than the stats count (e.g. an ACL hides some)."""
+    records: list = []
+    try:
+        while len(records) < min(expected, _MAX_RECORDS):
+            res = await page.evaluate(_JS_RECORDS, {
+                "table": info["table"], "query": info["query"], "token": token,
+                "offset": len(records), "limit": _RECORD_PAGE,
+            })
+            if res["status"] != 200:
+                return None, f"读取记录失败（接口返回 {res['status']}）"
+            batch = json.loads(res["text"])["result"]
+            if not batch:
+                break
+            records.extend(batch)
+    except Exception as e:
+        return None, f"读取记录失败（{type(e).__name__}）"
+    if len(records) < expected:
+        return None, f"只读到 {len(records)} 条记录，少于统计数 {expected}"
+    return records, None
+
+
+async def _apply_exclusions(page, token, info: dict, res: dict, terms: list[str]) -> None:
+    """Replace the REST count in `res` by the number of records whose customer is not in `terms`, and attach
+    the classified records for review. When the records can't be read the count is left as is and flagged."""
+    total = res["count"]
+    if total > _MAX_RECORDS:
+        res.update(exclusion="skipped", note=f"记录数超过 {_MAX_RECORDS}，未应用客户排除")
+        return
+    status("读取记录并按客户排除…")
+    records, reason = await _fetch_records(page, token, info, total)
+    if records is None:
+        res.update(exclusion="skipped", note=f"{reason}，未应用客户排除")
+        return
+    items = sn_exclusions.classify(records, terms)
+    res.update(
+        exclusion="applied", total=len(items), count=sum(1 for i in items if not i["excluded"]),
+        items=items[: sn_exclusions.MAX_ITEMS],
+    )
+    if len(items) > sn_exclusions.MAX_ITEMS:
+        res["note"] = f"明细只保留前 {sn_exclusions.MAX_ITEMS} 条，复核列表不完整"
+
+
+async def cmd_count(urls: list[str], terms: list[str] | None = None) -> None:
     from playwright.async_api import async_playwright
 
     automation_dir = ensure_automation_profile()
@@ -534,6 +599,8 @@ async def cmd_count(urls: list[str]) -> None:
                     n = await _rest_count_fast(page, token, info)
                     if n is not None and n > 0:
                         fast = {"url": url, "count": n, "source": "rest"}
+                        if terms:
+                            await _apply_exclusions(page, token, info, fast, terms)
                 if fast is not None:
                     results[i] = fast
                     _emit_result(fast)
@@ -544,6 +611,13 @@ async def cmd_count(urls: list[str]) -> None:
             for n, (i, url) in enumerate(deferred, 1):
                 status(f"正在逐个确认 ({n}/{len(deferred)})…")
                 res = await _count_one(page, holder, url)
+                if terms and res.get("count"):
+                    if res.get("source") == "rest":
+                        # The page is still on this link's instance, so the table API works here too.
+                        info = sn_query.parse_list_url(url)
+                        await _apply_exclusions(page, await _get_token(page, holder), info, res, terms)
+                    else:
+                        res.update(exclusion="skipped", note="这个数字来自页面读取，无法按客户排除")
                 results[i] = res
                 _emit_result(res)
 
@@ -732,13 +806,16 @@ def main() -> None:
         elif cmd == "count" and len(sys.argv) >= 3:
             if sys.argv[2] == "--file":
                 with open(sys.argv[3], encoding="utf-8") as f:
-                    urls = json.load(f)
+                    data = json.load(f)
+                # A plain list of urls, or {"urls": [...], "exclusion_terms": [...]}.
+                urls = data["urls"] if isinstance(data, dict) else data
+                terms = data.get("exclusion_terms") if isinstance(data, dict) else None
             else:
-                urls = sys.argv[2:]
+                urls, terms = sys.argv[2:], None
             if not urls:
                 error("没有需要读取的链接")
                 sys.exit(2)
-            asyncio.run(cmd_count(urls))
+            asyncio.run(cmd_count(urls, terms))
         elif cmd == "resolve" and len(sys.argv) >= 4 and sys.argv[2] == "--file":
             with open(sys.argv[3], encoding="utf-8") as f:
                 urls = json.load(f)

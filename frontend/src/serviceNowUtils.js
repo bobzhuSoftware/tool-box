@@ -69,6 +69,32 @@ export const urlProblem = (url) => {
 
 export const shortError = (s) => (s.length > 16 ? `${s.slice(0, 16)}…` : s)
 
+// Customer exclusion: a count read with the exclusion carries the classified records (`items`);
+// the manual corrections (ticket number -> 'keep' | 'exclude') adjust it without another refresh.
+export const overrideMap = (overrides) => Object.fromEntries((overrides || []).map((o) => [o.number, o.action]))
+
+export const itemExcluded = (item, overrides) => {
+  const action = overrides[item.number]
+  return action === 'keep' ? false : action === 'exclude' ? true : item.excluded
+}
+
+export const effectiveCount = (v, overrides) => {
+  if (!v.items) return v.count
+  const changed = v.items.reduce((n, it) => n + (itemExcluded(it, overrides) === it.excluded ? 0 : it.excluded ? 1 : -1), 0)
+  return v.count + changed
+}
+
+// "total 14, 3 excluded by the list, 1 restored by hand" tooltip for a cell read with the exclusion.
+export const exclusionTitle = (v, overrides) => {
+  const rule = v.items.filter((it) => it.excluded).length
+  const restored = v.items.filter((it) => it.excluded && overrides[it.number] === 'keep').length
+  const forced = v.items.filter((it) => !it.excluded && overrides[it.number] === 'exclude').length
+  const parts = [`共 ${v.total} 条`, `名单排除 ${rule} 条`]
+  if (restored) parts.push(`人工恢复 ${restored} 条`)
+  if (forced) parts.push(`人工排除 ${forced} 条`)
+  return parts.join('，')
+}
+
 const SOURCE_NAMES = { rest: 'REST 接口', dom: '页面' }
 export const sourceSuffix = (source) => (SOURCE_NAMES[source] ? `（${SOURCE_NAMES[source]}）` : '')
 export const UNCONFIRMED_HINT = 'REST 返回 0，页面未能确认，数字可能不准，请在 ServiceNow 里核对'
