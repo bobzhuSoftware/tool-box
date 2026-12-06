@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 
-// Per-user customer exclusion: the name list plus the manual corrections to its result.
+// Per-user customer exclusion: the customer list (name, aliases, category) plus the manual corrections to its
+// result. `config.analysis[i]` holds the derived aliases and warnings of `config.entries[i]`.
 // `api` is the authorized JSON helper of useSnLinks.
 export default function useSnExclusions(api) {
-  const [config, setConfig] = useState({ enabled: true, terms: [], overrides: [] })
+  const [config, setConfig] = useState({ enabled: true, entries: [], previous_entries: [], overrides: [], analysis: [] })
   const [loaded, setLoaded] = useState(false)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
@@ -49,5 +50,18 @@ export default function useSnExclusions(api) {
     return save({ overrides: action ? [...rest, { number, action, at: existing?.action === action ? existing.at : '' }] : rest })
   }
 
-  return { config, loaded, error, saving, save, setOverride, api }
+  // Teaches the list another writing of a customer; the server saves it and returns the new config.
+  const addAlias = async (name, alias) => {
+    const res = await api('/api/servicenow/exclusions/alias', 'POST', { name, alias })
+    if (!res.ok) {
+      setError(res.error || '保存失败')
+      return { ok: false, error: res.error }
+    }
+    setError('')
+    latest.current = res.data
+    setConfig(res.data)
+    return { ok: true, error: '' }
+  }
+
+  return { config, loaded, error, saving, save, setOverride, addAlias, api }
 }

@@ -69,6 +69,14 @@ export const urlProblem = (url) => {
 
 export const shortError = (s) => (s.length > 16 ? `${s.slice(0, 16)}…` : s)
 
+// How sure the customer exclusion was about a record: excluded "review" hits are worth a second look,
+// kept "suspect" ones resemble a listed customer. `prefix` puts the label before the name (kept records).
+export const confidenceLabel = (item, prefix = false) => {
+  if (item.confidence === 'review') return prefix ? '待复核 ' : '，待复核'
+  if (item.confidence === 'suspect') return prefix ? '疑似 ' : '，疑似'
+  return ''
+}
+
 // Customer exclusion: a count read with the exclusion carries the classified records (`items`);
 // the manual corrections (ticket number -> 'keep' | 'exclude') adjust it without another refresh.
 export const overrideMap = (overrides) => Object.fromEntries((overrides || []).map((o) => [o.number, o.action]))

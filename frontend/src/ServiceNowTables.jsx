@@ -1124,6 +1124,7 @@ function ServiceNowTables({ token, onAuthError }) {
           value={reviewValue}
           overrides={overrides}
           onOverride={exclusions.setOverride}
+          onAddAlias={exclusions.addAlias}
           onClose={() => setReview(null)}
         />
       )}

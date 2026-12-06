@@ -47,6 +47,37 @@
 .sn-ex-number { white-space: nowrap; font-family: monospace; }
 .sn-ex-customer { padding: 0 0.15rem; border-radius: 3px; background: #fde68a; color: inherit; }
 .sn-ex-changed { background: #fffbeb; }
+.sn-ex-import-text { box-sizing: border-box; width: 100%; padding: 0.4rem 0.5rem; font-family: monospace; font-size: 0.85rem; }
+.sn-ex-conf { margin-left: 0.4rem; padding: 0 0.35rem; border-radius: 10px; font-size: 0.72rem; }
+.sn-ex-conf-review { background: #fef3c7; color: #92400e; }
+.sn-ex-conf-suspect { background: #fee2e2; color: #991b1b; }
+.sn-ex-help summary, .sn-ex-test summary { cursor: pointer; color: #555; font-size: 0.85rem; }
+.sn-ex-help ul { margin: 0.3rem 0 0; padding-left: 1.2rem; }
+.sn-ex-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.sn-ex-chips { display: flex; gap: 0.3rem; }
+.sn-ex-chip { padding: 0.15rem 0.6rem; border: 1px solid #d1d5db; border-radius: 12px; background: #fff; font-size: 0.8rem; cursor: pointer; }
+.sn-ex-chip.active { border-color: #6d28d9; box-shadow: 0 0 0 1px #6d28d9; }
+.sn-ex-search { flex: 1 1 10rem; min-width: 8rem; padding: 0.25rem 0.5rem; }
+.sn-ex-scroll { max-height: 26rem; overflow: auto; border: 1px solid #eee; border-radius: 4px; }
+.sn-ex-scroll .sn-ex-table { margin: 0; }
+.sn-ex-scroll .sn-ex-table th { position: sticky; top: 0; z-index: 1; background: #f9fafb; }
+.sn-ex-list td { vertical-align: top; }
+.sn-ex-name { box-sizing: border-box; width: 100%; min-width: 10rem; padding: 0.2rem 0.4rem; border: 1px solid transparent; border-radius: 4px; background: transparent; font: inherit; }
+.sn-ex-name:hover, .sn-ex-name:focus { border-color: #c7d2fe; background: #fff; }
+.sn-ex-cat { padding: 0.15rem 0.3rem; border: 1px solid #d1d5db; border-radius: 4px; font-size: 0.8rem; }
+.sn-ex-cat-flagship { background: #fecaca; border-color: #f87171; }
+.sn-ex-cat-focus { background: #fed7aa; border-color: #fb923c; }
+.sn-ex-cat-strategic { background: #d9f99d; border-color: #84cc16; }
+.sn-ex-aliases { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; }
+.sn-ex-alias { display: inline-flex; align-items: center; gap: 0.2rem; padding: 0 0.4rem; border-radius: 10px; background: #e0e7ff; color: #3730a3; font-size: 0.78rem; line-height: 1.5; }
+.sn-ex-alias button { padding: 0; border: 0; background: none; color: inherit; cursor: pointer; line-height: 1; }
+.sn-ex-alias-auto { background: #f3f4f6; color: #6b7280; cursor: help; }
+.sn-ex-alias-input { width: 6rem; padding: 0.1rem 0.4rem; border: 1px dashed #c7d2fe; border-radius: 10px; background: transparent; font-size: 0.78rem; }
+.sn-ex-warn { margin-top: 0.15rem; color: #b45309; font-size: 0.75rem; }
+.sn-ex-del { padding: 0 0.3rem; border: 0; background: none; cursor: pointer; opacity: 0.5; }
+.sn-ex-del:hover { opacity: 1; }
+.sn-ex-savebar { position: sticky; bottom: 0; display: flex; align-items: center; gap: 0.6rem; padding: 0.5rem 0.75rem; border: 1px solid #fcd34d; border-radius: 6px; background: #fffbeb; font-size: 0.85rem; }
+.sn-ex-textmode { display: flex; flex-direction: column; gap: 0.4rem; }
 
 /* Edit mode: fixed column widths and top alignment so header/cell inputs line up whatever the content. */
 .sn-editing th, .sn-editing td { padding: 0.35rem 0.6rem; vertical-align: top; }

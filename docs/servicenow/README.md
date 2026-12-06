@@ -26,8 +26,11 @@
 - **编辑内容**：只作用于当前表格，可改表格标题、行名、列名和各格列表 URL（格式不对会标红，刷新时跳过）。没有“保存”按钮，改动停止输入约 0.6 秒后自动保存，工具栏显示保存状态，失败可点击重试。切换表格或点刷新会退出编辑态。
 - **表格管理**：标签旁的 `⋯` 菜单（重命名、复制一份、删除），双击标签也可重命名；新建表格先输入名称（默认自动编号，如“新表格 2”），默认 2×2，直接进入编辑。删除含链接的行或列会先确认。
 - **常用链接**：登录身份栏下面一条默认折叠的收藏列表（`🔖 常用链接 (N)`），按软件用户保存（key `servicenow_links`），每条有名称、链接、备注和可选的缩写。可打开、复制、编辑、删除。
-- **排除客户**：表格下方的折叠栏 `🚫 排除客户 (N)`，按软件用户保存（key `servicenow_exclusions`：开关、名单、人工修正），默认预置 Focus / Tech 两份客户名单共 39 个。刷新时对**所有**单元格生效：先用原条件的 REST 计数，再通过 table 接口取回记录（编号 + short description），取 short description 以 `_` 分隔的**第二段**作为客户，包含名单里任一名字（不区分大小写）就排除，数字 = 保留的条数。名字 ≤4 个字符（HP、Dell…）要求是独立的词，更长的名字出现即命中。第二段不存在的记录保留。
-  - 数字旁的 `−N` 打开复核列表：「已排除」「已保留」两页，客户段高亮，勾选「误筛，恢复计入」/「漏筛，强制排除」按 ticket 编号保存人工修正（保留 90 天），数字立即更新，下次刷新仍然有效。
+- **排除客户**：表格下方的折叠栏 `🚫 排除客户 (N)`，按软件用户保存（key `servicenow_exclusions`：开关、名单、上次导入前的名单、人工修正），默认预置 Focus / Tech 两份客户名单共 39 个。刷新时对**所有**单元格生效：先用原条件的 REST 计数，再通过 table 接口取回记录（编号 + short description），取 short description 以 `_` 分隔的**第二段**作为客户，与名单匹配，数字 = 保留的条数。第二段不存在的记录保留。
+  - 名单是一张表格，每行一个客户：类别（flagship / focus / strategic，彩色下拉）、客户名、别名。别名里蓝色的是手动加的（可 × 删除、`＋ 别名` 输入，逗号可一次加多个），灰色的是自动生成的（悬停看来源）：括号内外、`/` 两侧、去掉 Corp./Inc./Company 等后缀的写法、开头的缩写（`TSMC Taiwan …`）、首字母缩写。工具栏有类别筛选、搜索、`＋ 添加客户`、`⇪ 导入新名单`、`📝 文本模式`（一行 `名字 | 别名 | @类别`，也可粘贴 Excel 两列，用于批量编辑）、`↶ 撤销上次导入`。改动先留在页面上，底部固定条点「保存」才生效。重名、过短或过于通用的别名、同一写法指向两个客户，会在行内提示。保存时按类别、名字排序。
+  - 匹配召回优先，分三档（不区分大小写和标点）：**命中**名字/别名（≤4 个字符的名字和缩写要求是独立的词）= 排除；**待复核**（多词名字的所有词都在但顺序不同，或拼写相近，如 `Ericsoon`）= 也排除；**疑似**（多词名字只共有一个有区分度的词，如 `Western Union` 对 `Western Digital`；Global、Digital 等通用词不算）= 不排除，只提示。
+  - 「导入新名单并对比」（弹窗）：粘贴新名单（可带类别，Excel 两列直接复制），把同一客户的不同写法配成一对（如 `Google` ↔ `Alphabet (Google)`），分「同一客户 / 新增 / 删除」三个页签，逐项勾选后应用并保存；旧写法保留为别名，「撤销上次导入」可恢复。
+  - 数字旁的 `−N` 打开复核列表：「已排除」「已保留」两页，客户段高亮，待复核/疑似的排在最前并说明依据，可一键「加为某客户的别名」（疑似的同时排除）；勾选「误筛，恢复计入」/「漏筛，强制排除」按 ticket 编号保存人工修正（保留 90 天），数字立即更新，下次刷新仍然有效。
   - 数字来自页面读取（REST 读不到的条件，如 `sys_tags`）、记录数超过 5000、或读到的记录少于统计数时，无法排除：显示原数字加 ⚠ 并说明原因，不参与合计。
   - 栏里的「试一试」可以粘贴 short description，按文本框里的名单（未保存也行）看结果，不需要连接 ServiceNow。
   - 匹配逻辑在 `app/core/sn_exclusions.py`，测试 `test_sn_exclusions.py`。导入/导出（迁移）暂不包含排除名单。
@@ -61,7 +64,7 @@ stdout：
 表格：
 
 - `GET/POST /api/servicenow/config`：读取/保存表格定义。
-- `GET/POST /api/servicenow/exclusions`：读取/保存排除客户 `{enabled, terms, overrides:[{number, action: keep|exclude, at}]}`；`POST /api/servicenow/exclusions/test {terms, samples}`：只做匹配，不连 ServiceNow。
+- `GET/POST /api/servicenow/exclusions`：读取/保存排除客户 `{enabled, entries:[{name, aliases, category}], previous_entries, overrides:[{number, action: keep|exclude, at}]}`，响应多一个 `analysis`（与 `entries` 同序，每项 `{auto_aliases:[{text, why}], warnings}`）；旧版保存的 `terms` 文本行在首次读取时自动转成 `entries`。`POST …/preview {entries}`：编辑中的自动别名和提示；`POST …/parse {text}`：文本模式转条目；`POST …/test {entries, samples}`：只做匹配，不连 ServiceNow；`POST …/import {entries, text}`：新名单与当前名单对比，返回 `{matched, added, removed}`；`POST …/alias {name, alias}`：给某个客户加别名。worker 的 `exclusion_terms` 是 `[{name, aliases, category}]`，`items` 每条多了 `confidence`（`high`/`review`/`suspect`/null）、`reason`、`category`。
 
 常用链接：
 

@@ -549,7 +549,7 @@ async def _fetch_records(page, token, info: dict, expected: int):
     return records, None
 
 
-async def _apply_exclusions(page, token, info: dict, res: dict, terms: list[str]) -> None:
+async def _apply_exclusions(page, token, info: dict, res: dict, terms: list) -> None:
     """Replace the REST count in `res` by the number of records whose customer is not in `terms`, and attach
     the classified records for review. When the records can't be read the count is left as is and flagged."""
     total = res["count"]
@@ -570,7 +570,7 @@ async def _apply_exclusions(page, token, info: dict, res: dict, terms: list[str]
         res["note"] = f"明细只保留前 {sn_exclusions.MAX_ITEMS} 条，复核列表不完整"
 
 
-async def cmd_count(urls: list[str], terms: list[str] | None = None) -> None:
+async def cmd_count(urls: list[str], terms: list | None = None) -> None:
     from playwright.async_api import async_playwright
 
     automation_dir = ensure_automation_profile()
