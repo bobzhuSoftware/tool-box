@@ -44,6 +44,7 @@ function ConditionLibrary({ links, api, stream, onSave, onClose }) {
   const [adding, setAdding] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
   const [importText, setImportText] = useState('')
+  const [importTable, setImportTable] = useState('') // table of `__state__` links, which don't name one
   const [importItems, setImportItems] = useState(null) // preview of the pasted links
   const [importPicked, setImportPicked] = useState([]) // `${item index}|${raw}` of the chosen conditions
   const [importBusy, setImportBusy] = useState(false)
@@ -263,7 +264,7 @@ function ConditionLibrary({ links, api, stream, onSave, onClose }) {
     const urls = importText.split(/\s+/).filter(Boolean)
     if (!urls.length) { setError('请粘贴至少一条链接'); return }
     setImportBusy(true)
-    const res = await api('/api/servicenow/conditions/import/preview', 'POST', { urls })
+    const res = await api('/api/servicenow/conditions/import/preview', 'POST', { urls, table: importTable || table })
     if (!res.ok) { setImportBusy(false); setError(res.error); return }
     let items = res.data.items
     // Saved-list links keep their filter on the server: read it with the signed-in Edge, then preview
@@ -343,9 +344,17 @@ function ConditionLibrary({ links, api, stream, onSave, onClose }) {
           <textarea
             value={importText}
             onChange={(e) => { setImportText(e.target.value); setImportItems(null) }}
-            placeholder={'粘贴 simplelist、经典或已保存列表链接，每行一条。\n只导入里面的条件，链接本身不会保存。'}
+            placeholder={'粘贴 simplelist、经典、已保存列表或临时列表（含 __state__）链接，每行一条。\n只导入里面的条件，链接本身不会保存。'}
             rows={4}
           />
+          {!importItems && importText.includes('__state__') && data.tables.length > 0 && (
+            <label className="sn-hint">
+              临时列表链接里没有表名，条件导入到：
+              <select value={importTable || table} onChange={(e) => setImportTable(e.target.value)} aria-label="临时列表所属的表">
+                {data.tables.map((t) => <option key={t} value={t}>{t}</option>)}
+              </select>
+            </label>
+          )}
           {!importItems && (
             <button className="btn-primary btn-sm" onClick={previewImport} disabled={importBusy || !importText.trim()}>
               {importBusy ? '解析中…' : '解析链接'}

@@ -441,6 +441,8 @@ def cleanup_library(user: User = Depends(require_user)) -> SnLibraryResponse:
 # ---------------------------------------------------------------------------
 class SnImportRequest(BaseModel):
     urls: list[str]
+    # Table for state links (`__state__/b64~…`), whose address carries the filter but not the table.
+    table: str = ""
 
 
 class SnImportCondition(BaseModel):
@@ -455,6 +457,8 @@ class SnImportItem(BaseModel):
     ok: bool = False
     error: str = ""
     needs_resolve: bool = False
+    # For a state link: the original link; `url` is then the equivalent simplelist link used for import.
+    source: str = ""
     # Ids or codes in the conditions whose readable names haven't been read yet.
     names_missing: bool = False
     kind: str = ""
@@ -490,7 +494,7 @@ def _inspect_import_url(
         item.error = "已保存列表链接，需要先解析"
         return item, {}
     if not info["table"]:
-        item.error = "无法解析这条链接（需要 simplelist、经典列表或已保存列表链接）"
+        item.error = "无法解析这条链接（需要 simplelist、经典列表、已保存列表或含条件的 __state__ 列表链接）"
         return item, {}
     fragments, reason = sn_query.split_query(info["query"])
     units = [f for f in fragments if len(f) <= 1000]
@@ -521,9 +525,25 @@ def preview_import(body: SnImportRequest, user: User = Depends(require_user)) ->
     existing = {(e.table, e.raw) for e in _sync_library(user.id, get_links(user).links)}
     names = _condition_names(user.id)
     display = _load_value_names(user.id)
-    return SnImportPreview(
-        items=[_inspect_import_url(u, existing, names, display)[0] for u in _clean_import_urls(body.urls)]
-    )
+    items = []
+    for url in _clean_import_urls(body.urls):
+        source = ""
+        if len(url) <= 4000 and _is_servicenow_url(url):
+            info = sn_query.parse_list_url(url)
+            if info["kind"] == "statelist":
+                # Rewritten as a simplelist link on the chosen table, so preview, names and import work as usual.
+                problem = (
+                    "无法读取这条链接里的条件" if not info["query"]
+                    else "请先选择这条链接所属的表" if not _TABLE_RE.match(body.table) else ""
+                )
+                if problem:
+                    items.append(SnImportItem(url=url, error=problem))
+                    continue
+                source, url = url, sn_query.build_url("simplelist", info["host"], body.table, info["query"], "临时列表")
+        item = _inspect_import_url(url, existing, names, display)[0]
+        item.source = source
+        items.append(item)
+    return SnImportPreview(items=items)
 
 
 class SnResolveRequest(BaseModel):

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+﻿import { useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import LinkComposer from './LinkComposer'
 import ConditionLibrary from './ConditionLibrary'
@@ -139,6 +139,25 @@ function ServiceNowLinks({ store, usageCount }) {
   const saveComposed = async (entry) => {
     if (links.length >= MAX_LINKS) return `最多保存 ${MAX_LINKS} 条链接`
     const res = await store.persist([...links, { id: newId(), ...entry }])
+    if (!res.ok) return res.error || '保存失败'
+    setComposingId(null)
+    return ''
+  }
+
+  // Overwrites the composer's base link with the composed conditions, keeping its id (so cells and
+  // formulas that reference it stay valid); resolves to an error message, or '' on success.
+  const updateComposed = async (entry) => {
+    const old = links.find((l) => l.id === composingId)
+    if (!old) return '链接不存在'
+    const { refs = 0, formulas = 0 } = usageCount?.(old) || {}
+    const used = refs + formulas
+    const warn = used ? `\n\n有 ${used} 个表格单元格正在使用它，保存后这些单元格会按新条件重新计算。` : ''
+    if (!window.confirm(`用新条件覆盖链接「${old.name}」？${warn}`)) return null
+    if (entry.alias !== undefined && old.alias && old.alias.toLowerCase() !== entry.alias.toLowerCase() && formulas
+      && !window.confirm(`有 ${formulas} 个公式在使用缩写 [${old.alias}]，修改后这些公式会报错，需要手动更新。继续？`)) {
+      return null
+    }
+    const res = await store.persist(links.map((l) => (l.id === old.id ? { ...l, ...entry } : l)))
     if (!res.ok) return res.error || '保存失败'
     setComposingId(null)
     return ''
@@ -354,6 +373,7 @@ function ServiceNowLinks({ store, usageCount }) {
               links={links}
               api={store.api}
               onSave={saveComposed}
+              onUpdate={updateComposed}
               onCancel={() => setComposingId(null)}
             />
           </div>

@@ -11,14 +11,16 @@ export const conflicts = (a, b) =>
   )
 
 // Builds a new saved link from the conditions of existing links: pick the conditions to keep or add,
-// choose the output format (classic or simplelist), and save the result as a new link.
-function LinkComposer({ base, links, api, onSave, onCancel }) {
+// choose the output format (classic or simplelist), and save the result as a new link
+// or overwrite the base link in place.
+function LinkComposer({ base, links, api, onSave, onUpdate, onCancel }) {
   const [data, setData] = useState(null) // conditions of every saved link
   const [libraryItems, setLibraryItems] = useState([]) // the condition library
   const [loadError, setLoadError] = useState('')
   const [selected, setSelected] = useState([])
   const [format, setFormat] = useState(linkKind(base.url))
   const [name, setName] = useState(`${base.name} 组合`)
+  const [nameTouched, setNameTouched] = useState(false) // overwriting keeps the original name unless edited
   const [alias, setAlias] = useState('')
   const [note, setNote] = useState('')
   const [preview, setPreview] = useState(null) // { url } | { error }
@@ -131,6 +133,35 @@ function LinkComposer({ base, links, api, onSave, onCancel }) {
     if (err) setError(err)
   }
 
+  // Overwrites the base link. The simplelist title is baked into the URL, so rebuild it with the
+  // original name unless the user typed a new one.
+  const update = async () => {
+    const trimmedAlias = alias.trim()
+    if (!selected.length) { setError('请至少选择一个条件'); return }
+    if (trimmedAlias && !ALIAS_RE.test(trimmedAlias)) {
+      setError('缩写只能包含字母、数字、下划线，不能以数字开头，最长 20 个字符')
+      return
+    }
+    if (trimmedAlias && links.some((l) => l.id !== base.id && (l.alias || '').toLowerCase() === trimmedAlias.toLowerCase())) {
+      setError(`缩写「${trimmedAlias}」已被其他链接使用`)
+      return
+    }
+    const newName = nameTouched ? name.trim() : ''
+    setBusy(true)
+    setError('')
+    const res = await api('/api/servicenow/links/build', 'POST', {
+      base_id: base.id, conditions: selected, format, title: newName || base.name,
+    })
+    if (!res.ok) { setBusy(false); setError(res.error); return }
+    const entry = { url: res.data.url }
+    if (newName) entry.name = newName
+    if (trimmedAlias) entry.alias = trimmedAlias
+    if (note.trim()) entry.note = note.trim()
+    const err = await onUpdate(entry)
+    setBusy(false)
+    if (err) setError(err)
+  }
+
   if (loadError) {
     return (
       <div className="sn-comp">
@@ -184,9 +215,9 @@ function LinkComposer({ base, links, api, onSave, onCancel }) {
           <label><input type="radio" checked={format === 'classic'} onChange={() => setFormat('classic')} /> 经典</label>
           <label><input type="radio" checked={format === 'simplelist'} onChange={() => setFormat('simplelist')} /> simplelist</label>
         </div>
-        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="新链接的名称" maxLength={100} />
-        <input value={alias} onChange={(e) => setAlias(e.target.value)} placeholder="缩写（可选，用于公式）" maxLength={20} />
-        <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="备注（可选）" maxLength={500} />
+        <input value={name} onChange={(e) => { setName(e.target.value); setNameTouched(true) }} placeholder="新链接的名称（覆盖当前链接时，不改则保留原名）" maxLength={100} />
+        <input value={alias} onChange={(e) => setAlias(e.target.value)} placeholder="缩写（可选，用于公式；覆盖时留空则保留原缩写）" maxLength={20} />
+        <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="备注（可选；覆盖时留空则保留原备注）" maxLength={500} />
       </div>
 
       <div className="sn-comp-preview">
@@ -197,6 +228,7 @@ function LinkComposer({ base, links, api, onSave, onCancel }) {
 
       <div className="sn-links-form-actions">
         <button className="btn-primary btn-sm" onClick={save} disabled={busy || !preview?.url}>保存为新链接</button>
+        <button className="btn-outline btn-sm" onClick={update} disabled={busy || !preview?.url} title="用当前勾选的条件直接修改这条链接，保留它的缩写和备注">保存到当前链接</button>
         <button className="btn-outline btn-sm" onClick={copy} disabled={!preview?.url}>{copied ? '已复制' : '复制链接'}</button>
         <button className="btn-outline btn-sm" onClick={onCancel} disabled={busy}>取消</button>
         {selected.length > 0 && <span className="sn-ref-note">已选 {selected.length} 个条件</span>}

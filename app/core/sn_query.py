@@ -7,6 +7,8 @@ as one unit such as "C^ORD"; units are checked, unchecked and AND-ed as a whole.
 (^NQ, ^EQ) are not supported; sort/group directives (^ORDERBY..., ^GROUPBY...) don't change
 a record count, so they are dropped.
 """
+import base64
+import json
 import re
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
@@ -52,13 +54,38 @@ def _classic_target(url: str) -> str:
     return ""
 
 
+def _state_query(token: str) -> str:
+    """The filter inside the base64 `__state__` of a Workspace list link, or ''."""
+    try:
+        raw = unquote(token).replace("-", "+").replace("_", "/")
+        data = json.loads(base64.b64decode(raw + "=" * (-len(raw) % 4)))
+    except ValueError:
+        return ""
+    stack = [data]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            ctrl = node.get("list_controller")
+            query = ctrl.get("_", {}).get("query") if isinstance(ctrl, dict) and isinstance(ctrl.get("_"), dict) else None
+            if isinstance(query, str):
+                return query
+            stack.extend(node.values())
+    return ""
+
+
 def parse_list_url(url: str) -> dict:
     """{kind, table, query, title, host, app_path}; table is '' when the link isn't a list link.
 
     A saved-list link (kind 'savedlist', .../list/params/list-id/<id>/tiny-id/<tiny>) keeps its filter
-    on the server, so table and query stay '' until it is resolved in a signed-in browser."""
+    on the server, so table and query stay '' until it is resolved in a signed-in browser.
+    A state link (kind 'statelist', .../list/params/list-id/<id>/__state__/b64~<base64>) carries its filter
+    in the address but not the table, so table stays '' and query is filled in."""
     p = urlparse(url)
     out = {"kind": "", "table": "", "query": "", "title": "", "host": p.netloc, "app_path": ""}
+    st = re.search(r"/list/params/list-id/[^/]+/__state__/b64~([^/?#]+)", p.path)
+    if st:
+        out.update(kind="statelist", query=_state_query(st.group(1)))
+        return out
     s = re.search(r"/list/params/list-id/[^/]+/tiny-id/[^/?#]+", p.path)
     if s:
         out.update(kind="savedlist", app_path=p.path[: s.start()])
