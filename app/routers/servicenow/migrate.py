@@ -36,7 +36,8 @@ router = APIRouter()
 _FORMAT = "servicenow-migrate"
 _VERSION = 1
 _REF_PREFIX = "ref:"
-_FORMULA_ALIAS_RE = re.compile(r"\[\s*([A-Za-z_][A-Za-z0-9_]*)\s*\]")
+# Matches a "text" literal (so a [..] inside it is left alone) or an [alias]; only an alias sets group 1.
+_FORMULA_ALIAS_RE = re.compile(r'"(?:[^"]|"")*"|\[\s*([A-Za-z_][A-Za-z0-9_]*)\s*\]')
 _CELL_KEY_RE = re.compile(r"^(\d+),(\d+)$")
 _SUM_KEY_RE = re.compile(r"^[rc]\d+$")
 _SECTIONS = ("tables", "links", "conditions")
@@ -207,6 +208,8 @@ def _rewrite_cell(value: str, id_map: dict[str, str], alias_map: dict[str, str])
         return _REF_PREFIX + id_map.get(old, old)
     if v.startswith("="):
         def sub(m: re.Match) -> str:
+            if m.group(1) is None:
+                return m.group(0)
             new = alias_map.get(m.group(1).lower())
             return f"[{new}]" if new and new.lower() != m.group(1).lower() else m.group(0)
 
@@ -219,7 +222,7 @@ def _is_dangling(value: str, link_ids: set[str], aliases: set[str]) -> bool:
     if v.startswith(_REF_PREFIX):
         return v[len(_REF_PREFIX):] not in link_ids
     if v.startswith("="):
-        return any(a.lower() not in aliases for a in _FORMULA_ALIAS_RE.findall(v))
+        return any(m.group(1).lower() not in aliases for m in _FORMULA_ALIAS_RE.finditer(v) if m.group(1))
     return False
 
 

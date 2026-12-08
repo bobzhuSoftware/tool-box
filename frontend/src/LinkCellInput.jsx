@@ -29,7 +29,9 @@ function LinkCellInput({ value, links, ready, problem, onChange }) {
   }
 
   const isFormula = value.trim().startsWith('=')
-  const typing = isFormula ? OPEN_ALIAS.exec(value) : null
+  // An open quote means the cursor is inside a "text", where "[" is just text.
+  const inText = (value.match(/"/g) || []).length % 2 === 1
+  const typing = isFormula && !inText ? OPEN_ALIAS.exec(value) : null
   const partial = typing ? typing[1].toLowerCase() : ''
   const aliased = links.filter((l) => l.alias)
 
@@ -46,7 +48,7 @@ function LinkCellInput({ value, links, ready, problem, onChange }) {
       onChange(value.replace(OPEN_ALIAS, `[${link.alias}]`))
     } else if (isFormula) {
       const last = value.trimEnd().slice(-1)
-      onChange(`${value.trimEnd()}${last === ']' || last === ')' || /\d/.test(last) ? '+' : ''}[${link.alias}]`)
+      onChange(`${value.trimEnd()}${last === ']' || last === ')' || last === '"' || /\d/.test(last) ? '+' : ''}[${link.alias}]`)
     } else {
       onChange(`${REF_PREFIX}${link.id}`)
     }
@@ -58,7 +60,7 @@ function LinkCellInput({ value, links, ready, problem, onChange }) {
     <span className="sn-ref-wrap" ref={wrapRef}>
       <input
         className={`sn-url-input ${problem ? 'sn-url-invalid' : ''}`}
-        placeholder="链接，或公式 =[缩写]+[缩写]"
+        placeholder={'链接，或公式 =[缩写]+[缩写]、=[缩写]+"+"+[缩写]'}
         title={problem}
         value={value}
         onChange={(e) => onChange(e.target.value)}

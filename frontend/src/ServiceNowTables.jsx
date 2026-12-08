@@ -674,7 +674,8 @@ function ServiceNowTables({ token, onAuthError }) {
     }
   }
 
-  // Sum of the formula's variables. Variables without data count as 0 and make the result partial (⚠),
+  // Value of the formula: a sum of its variables, or text when it concatenates. Variables without data
+  // count as 0 in a sum (text shows "—") and make the result partial (⚠),
   // the same way incomplete totals behave. An unconfirmed 0 is still shown, with ⚠, instead of hiding
   // the number; like the plain cell it is not a trusted count for totals and copying.
   const formulaInfo = (raw) => {
@@ -683,7 +684,7 @@ function ServiceNowTables({ token, onAuthError }) {
     if (f.loading || entries.some(([, v]) => pending.has(v.url))) return { kind: 'pending', text: '…' }
     const failures = {}
     const unconfirmed = []
-    const { total, missing } = evaluateFormula(f.parsed.ast, (key) => {
+    const { kind: resultKind, value: total, missing } = evaluateFormula(f.parsed.ast, (key) => {
       const v = counts.values[f.vars[key].url]
       if (!v || v.error) { failures[key] = v?.error || '尚未读取'; return null }
       if (v.unconfirmed || v.exclusion === 'skipped') unconfirmed.push({ alias: f.vars[key].alias, why: v.exclusion === 'skipped' ? v.note : UNCONFIRMED_HINT })
@@ -697,9 +698,11 @@ function ServiceNowTables({ token, onAuthError }) {
     const excludedCount = reviewUrls.length
       ? reviewUrls.reduce((n, u) => n + counts.values[u].total - effectiveCount(counts.values[u], overrides), 0)
       : null
-    const extra = { reviewUrls, excludedCount }
+    // A text result is not a count: it is shown and copied as is, but left out of totals (see sumCellInfo).
+    const textResult = resultKind === 'text'
+    const extra = { reviewUrls, excludedCount, textResult }
     if (missing.length === entries.length && entries.length) {
-      return { kind: 'none', text: '—', title: `${expr}\n没有数据：\n${missingDetail}` }
+      return { kind: 'none', text: '—', title: `${expr}\n没有数据：\n${missingDetail}`, textResult }
     }
     if (missing.length) {
       const detail = [`结果不完整，缺少：\n${missingDetail}`, unconfirmedDetail].filter(Boolean).join('\n')
@@ -713,6 +716,7 @@ function ServiceNowTables({ token, onAuthError }) {
       .join('\n')
     const title = [expr, values, unconfirmedDetail].filter(Boolean).join('\n')
     if (unconfirmed.length) return { kind: 'unconfirmed', text: `${total} ⚠`, value: total, title, ...extra }
+    if (textResult) return { kind: 'text', text: total, title, ...extra }
     return { kind: 'count', text: String(total), value: total, title, ...extra }
   }
 
@@ -764,6 +768,7 @@ function ServiceNowTables({ token, onAuthError }) {
       const url = t.cells[k]
       if (!url?.trim()) continue
       const info = cellInfo(url)
+      if (info.textResult) continue
       if (info.kind === 'count') { total += info.value; counted += 1 } else missing += 1
     }
     if (!counted && !missing) return { kind: 'sum', text: '', partial: false }
@@ -794,7 +799,7 @@ function ServiceNowTables({ token, onAuthError }) {
       }
       const raw = t.cells[cellKey(r, c)]
       const info = cellInfo(raw)
-      if (info.kind === 'count') return info.text
+      if (info.kind === 'count' || info.kind === 'text') return info.text
       if (raw?.trim()) missing += 1
       return ''
     }

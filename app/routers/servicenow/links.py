@@ -441,8 +441,8 @@ def cleanup_library(user: User = Depends(require_user)) -> SnLibraryResponse:
 # ---------------------------------------------------------------------------
 class SnImportRequest(BaseModel):
     urls: list[str]
-    # Table for state links (`__state__/b64~…`), whose address carries the filter but not the table.
-    table: str = ""
+    # Tables chosen by hand for state links (`__state__/b64~…`) whose table couldn't be read: url -> table.
+    tables: dict[str, str] = {}
 
 
 class SnImportCondition(BaseModel):
@@ -457,8 +457,6 @@ class SnImportItem(BaseModel):
     ok: bool = False
     error: str = ""
     needs_resolve: bool = False
-    # For a state link: the original link; `url` is then the equivalent simplelist link used for import.
-    source: str = ""
     # Ids or codes in the conditions whose readable names haven't been read yet.
     names_missing: bool = False
     kind: str = ""
@@ -492,6 +490,14 @@ def _inspect_import_url(
         # The filter of a saved list lives on the server; /conditions/import/resolve/stream reads it.
         item.needs_resolve = True
         item.error = "已保存列表链接，需要先解析"
+        return item, {}
+    if info["kind"] == "statelist":
+        # The address has the filter but not the table; /conditions/import/resolve/stream reads the table.
+        if not info["query"]:
+            item.error = "无法读取这条链接里的条件"
+        else:
+            item.needs_resolve = True
+            item.error = "临时列表链接，需要先读取所属的表"
         return item, {}
     if not info["table"]:
         item.error = "无法解析这条链接（需要 simplelist、经典列表、已保存列表或含条件的 __state__ 列表链接）"
@@ -527,22 +533,13 @@ def preview_import(body: SnImportRequest, user: User = Depends(require_user)) ->
     display = _load_value_names(user.id)
     items = []
     for url in _clean_import_urls(body.urls):
-        source = ""
-        if len(url) <= 4000 and _is_servicenow_url(url):
+        table = body.tables.get(url, "")
+        if table and len(url) <= 4000 and _is_servicenow_url(url):
             info = sn_query.parse_list_url(url)
-            if info["kind"] == "statelist":
-                # Rewritten as a simplelist link on the chosen table, so preview, names and import work as usual.
-                problem = (
-                    "无法读取这条链接里的条件" if not info["query"]
-                    else "请先选择这条链接所属的表" if not _TABLE_RE.match(body.table) else ""
-                )
-                if problem:
-                    items.append(SnImportItem(url=url, error=problem))
-                    continue
-                source, url = url, sn_query.build_url("simplelist", info["host"], body.table, info["query"], "临时列表")
-        item = _inspect_import_url(url, existing, names, display)[0]
-        item.source = source
-        items.append(item)
+            if info["kind"] == "statelist" and info["query"] and _TABLE_RE.match(table):
+                # A table chosen by hand: previewed as a simplelist link on that table, like a resolved one.
+                url = sn_query.build_url("simplelist", info["host"], table, info["query"], "临时列表")
+        items.append(_inspect_import_url(url, existing, names, display)[0])
     return SnImportPreview(items=items)
 
 
@@ -552,15 +549,15 @@ class SnResolveRequest(BaseModel):
 
 @router.post("/api/servicenow/conditions/import/resolve/stream")
 async def resolve_import_links(body: SnResolveRequest, user: User = Depends(require_user)):
-    """Reads the filter behind saved-list links with the signed-in Edge identity (the one selected in the
-    count tables). Each RESULT carries a `resolved_url`, an equivalent simplelist link that the normal
-    preview / import endpoints understand. The readable names of the ids in the filters are read in the
-    same browser session and saved."""
+    """Reads the filter behind saved-list links, and the table of state links (their filter is in the
+    address), with the signed-in Edge identity (the one selected in the count tables). Each RESULT carries
+    a `resolved_url`, an equivalent simplelist link that the normal preview / import endpoints understand.
+    The readable names of the ids in the filters are read in the same browser session and saved."""
     urls = _clean_import_urls(body.urls)
     if any(len(u) > 4000 or not _is_servicenow_url(u) for u in urls):
         raise HTTPException(status_code=400, detail=_HOST_PROBLEM)
-    if any(sn_query.parse_list_url(u)["kind"] != "savedlist" for u in urls):
-        raise HTTPException(status_code=400, detail="只能解析已保存列表链接")
+    if any(sn_query.parse_list_url(u)["kind"] not in ("savedlist", "statelist") for u in urls):
+        raise HTTPException(status_code=400, detail="只能解析已保存列表或临时列表链接")
     state = _load_accounts(user.id)
     acc = _require_account(state, state.selected)
     return _stream_worker(user, acc.id, ["resolve"], urls=urls, on_result=lambda data: _on_worker_result(user.id, data))

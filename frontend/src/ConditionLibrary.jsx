@@ -44,7 +44,6 @@ function ConditionLibrary({ links, api, stream, onSave, onClose }) {
   const [adding, setAdding] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
   const [importText, setImportText] = useState('')
-  const [importTable, setImportTable] = useState('') // table of `__state__` links, which don't name one
   const [importItems, setImportItems] = useState(null) // preview of the pasted links
   const [importPicked, setImportPicked] = useState([]) // `${item index}|${raw}` of the chosen conditions
   const [importBusy, setImportBusy] = useState(false)
@@ -264,7 +263,7 @@ function ConditionLibrary({ links, api, stream, onSave, onClose }) {
     const urls = importText.split(/\s+/).filter(Boolean)
     if (!urls.length) { setError('请粘贴至少一条链接'); return }
     setImportBusy(true)
-    const res = await api('/api/servicenow/conditions/import/preview', 'POST', { urls, table: importTable || table })
+    const res = await api('/api/servicenow/conditions/import/preview', 'POST', { urls })
     if (!res.ok) { setImportBusy(false); setError(res.error); return }
     let items = res.data.items
     // Saved-list links keep their filter on the server: read it with the signed-in Edge, then preview
@@ -287,7 +286,13 @@ function ConditionLibrary({ links, api, stream, onSave, onClose }) {
       items = items.map((it) => {
         if (!it.needs_resolve) return it
         if (previews[it.url]) return previews[it.url]
-        return { ...it, needs_resolve: false, error: resolved[it.url]?.error || run.error || '无法读取这条已保存列表链接' }
+        // A temporary list whose table couldn't be read can still be imported by choosing the table.
+        return {
+          ...it,
+          needs_resolve: false,
+          pickTable: it.url.includes('__state__'),
+          error: resolved[it.url]?.error || run.error || '无法读取这条已保存列表链接',
+        }
       })
     }
     // Names of ids (people, states…) only change how conditions are shown; failing to read them is harmless.
@@ -312,6 +317,18 @@ function ConditionLibrary({ links, api, stream, onSave, onClose }) {
 
   const toggleImportPick = (key) => {
     setImportPicked((p) => (p.includes(key) ? p.filter((k) => k !== key) : [...p, key]))
+  }
+
+  // Imports a temporary list under a table chosen by hand (its table couldn't be read from the page).
+  const pickItemTable = async (i, tableName) => {
+    if (!tableName) return
+    const it = importItems[i]
+    const res = await api('/api/servicenow/conditions/import/preview', 'POST', { urls: [it.url], tables: { [it.url]: tableName } })
+    if (!res.ok) { setError(res.error); return }
+    setError('')
+    const next = { ...res.data.items[0], source: it.url }
+    setImportItems(importItems.map((x, j) => (j === i ? next : x)))
+    if (next.ok) setImportPicked((p) => [...p, ...next.conditions.filter((c) => !c.exists).map((c) => `${i}|${c.raw}`)])
   }
 
   const confirmImport = async () => {
@@ -347,14 +364,6 @@ function ConditionLibrary({ links, api, stream, onSave, onClose }) {
             placeholder={'粘贴 simplelist、经典、已保存列表或临时列表（含 __state__）链接，每行一条。\n只导入里面的条件，链接本身不会保存。'}
             rows={4}
           />
-          {!importItems && importText.includes('__state__') && data.tables.length > 0 && (
-            <label className="sn-hint">
-              临时列表链接里没有表名，条件导入到：
-              <select value={importTable || table} onChange={(e) => setImportTable(e.target.value)} aria-label="临时列表所属的表">
-                {data.tables.map((t) => <option key={t} value={t}>{t}</option>)}
-              </select>
-            </label>
-          )}
           {!importItems && (
             <button className="btn-primary btn-sm" onClick={previewImport} disabled={importBusy || !importText.trim()}>
               {importBusy ? '解析中…' : '解析链接'}
@@ -369,6 +378,15 @@ function ConditionLibrary({ links, api, stream, onSave, onClose }) {
                     {it.ok ? `${it.title || it.table}（${it.table}）` : '无法导入'}
                     {!it.ok && <span className="sn-links-error"> {it.error}</span>}
                   </div>
+                  {it.pickTable && !it.ok && data.tables.length > 0 && (
+                    <label className="sn-hint">
+                      手动选择所属的表：
+                      <select value="" onChange={(e) => pickItemTable(i, e.target.value)} aria-label="这条链接所属的表">
+                        <option value="">选择表…</option>
+                        {data.tables.map((t) => <option key={t} value={t}>{t}</option>)}
+                      </select>
+                    </label>
+                  )}
                   {it.ok && (
                     <ul className="sn-comp-list">
                       {it.conditions.map((c) => (

@@ -1,8 +1,12 @@
-// Cell formulas: "=" followed by additions of integers and [alias] references, with parentheses.
-//   expr := term ('+' term)*      term := INTEGER | '[' alias ']' | '(' expr ')'
+// Cell formulas: "=" followed by additions of integers, "text" and [alias] references, with parentheses.
+//   expr := term ('+' term)*      term := INTEGER | STRING | '[' alias ']' | '(' expr ')'
+// A '+' chain containing any text is a concatenation ([A] + "+" + [B] -> "12+7"); otherwise it adds.
+// Parentheses are evaluated first. Inside a STRING, "" is a literal quote.
 // Aliases are the short names set on saved links. Parsed by hand; never evaluated as code.
 
 const ALIAS_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+const STRING_RE = /"(?:[^"]|"")*"/g
+const MISSING_TEXT = '—'
 
 const tokenize = (src) => {
   const tokens = []
@@ -20,13 +24,29 @@ const tokenize = (src) => {
       if (!ALIAS_RE.test(alias)) return { error: alias ? `缩写 [${alias}] 格式不正确` : '[] 里没有缩写' }
       tokens.push({ type: 'var', alias })
       i = end + 1
+    } else if (ch === '"') {
+      let value = ''
+      let j = i + 1
+      for (;;) {
+        if (j >= src.length) return { error: '文本缺少结束的引号 "' }
+        if (src[j] === '"') {
+          if (src[j + 1] !== '"') break
+          value += '"'
+          j += 2
+        } else {
+          value += src[j]
+          j += 1
+        }
+      }
+      tokens.push({ type: 'str', value })
+      i = j + 1
     } else if (/\d/.test(ch)) {
       let j = i
       while (j < src.length && /\d/.test(src[j])) j += 1
       tokens.push({ type: 'num', value: Number(src.slice(i, j)) })
       i = j
     } else {
-      return { error: `公式里只支持加法、括号和整数，遇到了「${ch}」` }
+      return { error: `公式里只支持加法、括号、整数和 "文本"，遇到了「${ch}」` }
     }
   }
   return { tokens }
@@ -44,7 +64,7 @@ export const parseFormula = (src) => {
     const t = tokens[pos]
     if (!t) throw new Error('公式不完整')
     pos += 1
-    if (t.type === 'num') return t
+    if (t.type === 'num' || t.type === 'str') return t
     if (t.type === 'var') {
       aliases.add(t.alias.toLowerCase())
       return t
@@ -76,21 +96,32 @@ export const parseFormula = (src) => {
   }
 }
 
-// getValue(alias) -> number, or null when that variable has no data. Missing variables count as 0
-// and are reported, so callers can show a partial sum.
+const isText = (node) => node.type === 'str' || (node.type === 'add' && node.terms.some(isText))
+
+// getValue(alias) -> number, or null when that variable has no data. Missing variables are reported.
+// A sum counts them as 0 so callers can show a partial total. In text a missing variable shows as "—";
+// a sum nested in text with a missing variable is "—" as a whole, not a misleading partial number.
+// Returns { kind: 'number', value: number, missing } or { kind: 'text', value: string, missing }.
 export const evaluateFormula = (ast, getValue) => {
   const missing = new Set()
-  const walk = (node) => {
-    if (node.type === 'num') return node.value
+  let holes = 0
+  const walk = (node, nested) => {
+    if (node.type === 'num' || node.type === 'str') return node.value
     if (node.type === 'var') {
       const v = getValue(node.alias.toLowerCase())
-      if (v === null || v === undefined) { missing.add(node.alias); return 0 }
+      if (v === null || v === undefined) { missing.add(node.alias); holes += 1; return null }
       return v
     }
-    return node.terms.reduce((sum, t) => sum + walk(t), 0)
+    const before = holes
+    if (isText(node)) {
+      return node.terms.map((t) => { const v = walk(t, true); return v === null ? MISSING_TEXT : String(v) }).join('')
+    }
+    const sum = node.terms.reduce((s, t) => s + (walk(t, nested) ?? 0), 0)
+    return nested && holes > before ? null : sum
   }
-  return { total: walk(ast), missing: [...missing] }
+  const value = walk(ast, false)
+  return { kind: isText(ast) ? 'text' : 'number', value, missing: [...missing] }
 }
 
 export const formulaMentions = (formula, alias) =>
-  !!alias && new RegExp(`\\[\\s*${alias}\\s*\\]`, 'i').test(formula)
+  !!alias && new RegExp(`\\[\\s*${alias}\\s*\\]`, 'i').test(formula.replace(STRING_RE, ''))

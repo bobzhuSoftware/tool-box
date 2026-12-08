@@ -7,7 +7,7 @@ session is then reused) and returns the record count of each list.
 Usage:
     python servicenow_worker.py count <url> [<url> ...]
     python servicenow_worker.py count --file <json file: a list of urls, or {"urls", "exclusion_terms"}>
-    python servicenow_worker.py resolve --file <json file with a list of saved-list urls>
+    python servicenow_worker.py     resolve --file <json file with a list of saved-list / state-list urls>
     python servicenow_worker.py names --file <json file with [{"table", "targets": {field: [values]}}]>
     python servicenow_worker.py login
 
@@ -468,8 +468,28 @@ async def _capture_tiny_layout(resp, captured: list) -> None:
         return
 
 
+async def _capture_state_table(resp, list_id: str, found: dict) -> None:
+    """Find the table of a Workspace list (state link) from what its page loads. found['menu'] is the table
+    the list menu gives for this list id (exact); found['history'] is the title the page records for the
+    visit, which is the table name for a list (a temporary copy of a list has an id the menu doesn't know)."""
+    try:
+        if "/api/now/uxf/databroker/exec" in resp.url:
+            m = re.search(rf'"id":"{re.escape(list_id)}".{{0,300}}?"table":"([A-Za-z0-9_]+)"', await resp.text())
+            if m:
+                found["menu"] = m.group(1)
+        elif "/api/now/ui/history" in resp.url and resp.request.method == "POST":
+            nav = (json.loads(resp.request.post_data or "{}") or {}).get("navigator_history") or {}
+            title = nav.get("title") or ""
+            if list_id in (nav.get("url") or "") and re.match(r"^[a-z][a-z0-9_]{0,79}$", title):
+                found["history"] = title
+    except Exception:
+        return
+
+
 async def _resolve_one(page, url: str) -> dict:
     info = sn_query.parse_list_url(url)
+    if info["kind"] == "statelist":
+        return await _resolve_state(page, url, info)
     if info["kind"] != "savedlist":
         return {"url": url, "error": "不是已保存列表链接"}
     captured: list = []
@@ -496,6 +516,39 @@ async def _resolve_one(page, url: str) -> dict:
             "resolved_url": sn_query.build_url(
                 "simplelist", info["host"], layout["table"], layout["query"], layout["title"], info["app_path"]
             ),
+        }
+    finally:
+        page.remove_listener("response", handler)
+
+
+async def _resolve_state(page, url: str, info: dict) -> dict:
+    """A Workspace list link carries its filter in the address; only the table has to be read from the page."""
+    if not info["query"]:
+        return {"url": url, "error": "无法读取这条链接里的条件"}
+    list_id = re.search(r"/list-id/([^/]+)/", urlparse(url).path).group(1)
+    found: dict = {}
+    handler = lambda r: asyncio.create_task(_capture_state_table(r, list_id, found))  # noqa: E731
+    page.on("response", handler)
+    try:
+        await _open(page, url)
+        if not await _wait_servicenow(page, 60):
+            return {"url": url, "error": "未能进入 ServiceNow 页面（可能需要重新登录）"}
+        for tick in range(45):
+            if found.get("menu"):
+                break
+            await asyncio.sleep(1)
+            if found.get("history") and tick >= 8:  # give the menu a few seconds to arrive, then settle for the title
+                break
+        table = found.get("menu") or found.get("history") or ""
+        if not _NAME_RE.match(table):
+            return {"url": url, "query": info["query"], "error": "读不到这条链接所属的表，请手动选择"}
+        title = "临时列表"
+        return {
+            "url": url,
+            "table": table,
+            "query": info["query"],
+            "title": title,
+            "resolved_url": sn_query.build_url("simplelist", info["host"], table, info["query"], title),
         }
     finally:
         page.remove_listener("response", handler)

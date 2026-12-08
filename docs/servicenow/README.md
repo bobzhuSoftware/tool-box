@@ -34,7 +34,7 @@
   - 数字来自页面读取（REST 读不到的条件，如 `sys_tags`）、记录数超过 5000、或读到的记录少于统计数时，无法排除：显示原数字加 ⚠ 并说明原因，不参与合计。
   - 栏里的「试一试」可以粘贴 short description，按文本框里的名单（未保存也行）看结果，不需要连接 ServiceNow。
   - 匹配逻辑在 `app/core/sn_exclusions.py`，测试 `test_sn_exclusions.py`。导入/导出（迁移）暂不包含排除名单。
-- **单元格引用与公式**：编辑内容时，单元格可以填普通 URL，也可以引用常用链接：输入 `=` 开头的公式 `=[PB]+[PR]`（`[缩写]` 是链接上设置的缩写，支持加法、括号、整数），或用 🔖 按钮整格引用某条链接。设计见 [link-references.md](link-references.md)。
+- **单元格引用与公式**：编辑内容时，单元格可以填普通 URL，也可以引用常用链接：输入 `=` 开头的公式 `=[PB]+[PR]`（`[缩写]` 是链接上设置的缩写，支持加法、括号、整数；带 `"文本"` 时按拼接，如 `=[BURE] + "+" + [RURE]` 显示 `12+7`），或用 🔖 按钮整格引用某条链接。设计见 [link-references.md](link-references.md)。
 - **组合条件**：常用链接里的「组合」可以把几条链接的筛选条件勾选后重组成新链接，经典或 simplelist 格式任选，见 [condition-composer.md](condition-composer.md)。
 - **导入 / 导出（迁移）**：标签栏的「⇅ 迁移」可把统计表、常用链接、条件库导出成一个 JSON 文件，在另一台电脑上导入（也可直接把文件拖进页面），说明见 [migrate.md](migrate.md)。
 - **数字来源与可信度**：数字悬停显示来源（REST 接口 / 页面）。REST 返回 0、页面又没能确认时显示橙色的 `0 ⚠`，说明见 [count-consistency-check.md](count-consistency-check.md)。
