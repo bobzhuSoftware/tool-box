@@ -301,6 +301,12 @@ class SnUsedBy(BaseModel):
     name: str
 
 
+class SnTerm(BaseModel):
+    raw: str
+    field: str = ""
+    label: str
+
+
 class SnLibraryItem(BaseModel):
     table: str
     raw: str
@@ -312,6 +318,8 @@ class SnLibraryItem(BaseModel):
     field: str = ""
     op: str = ""
     value: str = ""
+    # The condition term by term (one term unless it is an OR group), for editing an OR group.
+    terms: list[SnTerm] = []
     used_by: list[SnUsedBy] = []
 
 
@@ -346,6 +354,7 @@ def _library_response(user_id: str, links: list[SnLink]) -> SnLibraryResponse:
             custom=e.raw in names,
             note=e.note,
             source=e.source,
+            terms=[SnTerm(**t) for t in sn_query.term_labels(e.raw, display.get(e.table))],
             used_by=used.get((e.table, e.raw), []),
             **sn_query.describe(e.raw),
         )
@@ -398,6 +407,113 @@ def save_library_condition(body: SnLibrarySave, user: User = Depends(require_use
         _set_condition_name(user.id, raw, body.name)
     _save_library(user.id, library)
     return _library_response(user.id, links)
+
+
+class SnValueOption(BaseModel):
+    value: str
+    name: str
+
+
+class SnValueOptions(BaseModel):
+    options: list[SnValueOption] = []
+
+
+@router.get("/api/servicenow/conditions/value-options")
+def get_value_options(table: str, field: str, user: User = Depends(require_user)) -> SnValueOptions:
+    """The ids with a known name for a field (people, choices...), from the names already read from
+    ServiceNow: what can be added to an OR group without typing an id."""
+    if not _TABLE_RE.match(table) or not _TABLE_RE.match(field):
+        raise HTTPException(status_code=400, detail="无效的表名或字段")
+    names = ((_load_value_names(user.id).get(table) or {}).get("values") or {}).get(field) or {}
+    options = [SnValueOption(value=v, name=n) for v, n in names.items() if isinstance(n, str) and n]
+    return SnValueOptions(options=sorted(options, key=lambda o: o.name.lower()))
+
+
+class SnLibraryReplace(BaseModel):
+    table: str
+    raw: str
+    new_raw: str
+    # replace: the condition becomes new_raw, in the library and in every saved link that uses it.
+    # copy: new_raw is added as another condition and nothing else changes.
+    mode: Literal["replace", "copy"] = "replace"
+    # None leaves the name / note as it is (replace carries them over); "" clears.
+    name: str | None = None
+    note: str | None = None
+
+
+class SnReplaceResult(BaseModel):
+    library: SnLibraryResponse
+    raw: str
+    links_updated: int = 0
+
+
+@router.post("/api/servicenow/conditions/replace")
+def replace_library_condition(body: SnLibraryReplace, user: User = Depends(require_user)) -> SnReplaceResult:
+    """Changes a condition (typically an OR group with a term added or removed). Links are rewritten with
+    their id kept, so table cells and formulas that refer to them keep working. Nothing is saved unless
+    every affected link can be rewritten."""
+    table = body.table.strip()
+    old = body.raw.strip()
+    new = body.new_raw.strip()
+    if not _TABLE_RE.match(table):
+        raise HTTPException(status_code=400, detail="无效的表名")
+    if not new or len(new) > 1000 or not sn_query.is_valid_unit(new):
+        raise HTTPException(status_code=400, detail="无效的条件")
+    if new == old:
+        raise HTTPException(status_code=400, detail="条件没有变化")
+    links = get_links(user).links
+    library = _sync_library(user.id, links)
+    entry = next((e for e in library if e.table == table and e.raw == old), None)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="找不到这个条件")
+    existing = next((e for e in library if e.table == table and e.raw == new), None)
+
+    new_links = links
+    updated = 0
+    if body.mode == "copy":
+        if existing is not None:
+            raise HTTPException(status_code=400, detail="条件库里已经有这个条件")
+        if len(library) >= _MAX_LIBRARY_CONDITIONS:
+            raise HTTPException(status_code=400, detail=f"最多保存 {_MAX_LIBRARY_CONDITIONS} 个条件")
+        target = SnLibraryEntry(table=table, raw=new, source="manual")
+        library.append(target)
+    else:
+        new_links = []
+        for link in links:
+            link_table, units = _link_units(link)
+            if link_table == table and old in units:
+                url = sn_query.replace_unit(link.url, old, new)
+                if not url or len(url) > 4000 or not _is_servicenow_url(url):
+                    raise HTTPException(status_code=400, detail=f"链接「{link.name}」改写后无效或过长，没有保存任何改动")
+                link = link.model_copy(update={"url": url})
+                updated += 1
+            new_links.append(link)
+        if existing is not None:
+            library.remove(entry)
+            if entry.source != "link" and existing.source == "link":
+                existing.source = entry.source
+            if not existing.note:
+                existing.note = entry.note
+            target = existing
+        else:
+            entry.raw = new
+            if entry.source == "link" and not updated:
+                entry.source = "manual"
+            target = entry
+    if body.note is not None:
+        target.note = body.note.strip()[:500]
+
+    names = _condition_names(user.id)
+    if body.name is not None:
+        _set_condition_name(user.id, new, body.name)
+    elif body.mode == "replace" and names.get(old) and not names.get(new):
+        _set_condition_name(user.id, new, names[old])
+    if updated:
+        _set_user_setting(user.id, _LINKS_KEY, SnLinks(links=new_links).model_dump_json())
+    _save_library(user.id, library)
+    if body.mode == "replace" and not any(e.raw == old for e in library) and old in names:
+        _set_condition_name(user.id, old, "")
+    return SnReplaceResult(library=_library_response(user.id, new_links), raw=new, links_updated=updated)
 
 
 class SnLibraryKey(BaseModel):
@@ -708,7 +824,10 @@ def build_link(body: SnBuildRequest, user: User = Depends(require_user)) -> SnBu
         if len(f) > 1000 or not sn_query.is_valid_unit(f):
             raise HTTPException(status_code=400, detail="条件格式无效")
     fragments = list(dict.fromkeys(fragments))
-
+    if sum(1 for f in fragments if sn_query.is_group_unit(f)) > 1:
+        raise HTTPException(status_code=400, detail="只能选一个去重字段")
+    # The distinct field goes last, after the filter conditions.
+    fragments.sort(key=sn_query.is_group_unit)
     app_path = info["app_path"]
     if body.format == "simplelist" and not app_path:
         # A classic base has no app path; borrow it from a simplelist link, or a recorded table, on the same host.
@@ -729,3 +848,32 @@ def build_link(body: SnBuildRequest, user: User = Depends(require_user)) -> SnBu
     if len(url) > 4000 or not _is_servicenow_url(url):
         raise HTTPException(status_code=400, detail="生成的链接无效或过长")
     return SnBuildResponse(url=url, query=query)
+
+
+# ---------------------------------------------------------------------------
+# Distinct count: a link with ^GROUPBY<field> is counted by the distinct values of that field
+# ---------------------------------------------------------------------------
+class SnDistinctRequest(BaseModel):
+    url: str
+    # Field to count distinct values of (e.g. edi_case); empty goes back to counting records.
+    field: str = ""
+
+
+class SnDistinctResponse(BaseModel):
+    url: str
+    field: str
+
+
+@router.post("/api/servicenow/links/distinct")
+def set_link_distinct(body: SnDistinctRequest, user: User = Depends(require_user)) -> SnDistinctResponse:
+    """The link rewritten to count the distinct values of `field` (or records again when it is empty)."""
+    url = body.url.strip()
+    field = body.field.strip()
+    if len(url) > 4000 or not _is_servicenow_url(url):
+        raise HTTPException(status_code=400, detail=_HOST_PROBLEM)
+    if field and not sn_query.GROUP_FIELD_RE.fullmatch(field):
+        raise HTTPException(status_code=400, detail="字段名只能包含小写字母、数字、下划线和点（如 edi_case）")
+    new = sn_query.set_group_by(url, field)
+    if not new or len(new) > 4000:
+        raise HTTPException(status_code=400, detail="无法改写这条链接（需要 simplelist 或经典列表链接）")
+    return SnDistinctResponse(url=new, field=field)

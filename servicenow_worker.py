@@ -82,9 +82,10 @@ def _on_servicenow(url: str) -> bool:
 
 
 # Read the count straight from ServiceNow's aggregate API using the page's own session.
-_JS_STATS = """async ({table, query, token}) => {
+_JS_STATS = """async ({table, query, token, groupBy}) => {
     const qs = new URLSearchParams({sysparm_count: 'true'});
     if (query) qs.set('sysparm_query', query);
+    if (groupBy) qs.set('sysparm_group_by', groupBy);
     const headers = {'Accept': 'application/json'};
     if (token) headers['X-UserToken'] = token;
     const r = await fetch(`/api/now/stats/${table}?${qs.toString()}`, {headers, credentials: 'same-origin'});
@@ -92,10 +93,10 @@ _JS_STATS = """async ({table, query, token}) => {
     return {status: r.status, text};
 }"""
 
-# One page of records (number + short description) for the customer exclusion.
-_JS_RECORDS = """async ({table, query, token, offset, limit}) => {
+# One page of records (number + short description, plus any extra field) for the customer exclusion.
+_JS_RECORDS = """async ({table, query, token, offset, limit, fields}) => {
     const qs = new URLSearchParams({
-        sysparm_fields: 'number,short_description', sysparm_limit: String(limit),
+        sysparm_fields: fields, sysparm_limit: String(limit),
         sysparm_offset: String(offset), sysparm_exclude_reference_link: 'true',
     });
     qs.set('sysparm_query', query ? `${query}^ORDERBYnumber` : 'ORDERBYnumber');
@@ -147,6 +148,26 @@ _JS_DOM = """(title) => {
     }
     return null;
 }"""
+
+
+def _stats_args(info: dict, token, group_by: str | None = None) -> dict:
+    """Arguments of _JS_STATS for a parsed link. The ^GROUPBY of the link moves from the query to
+    sysparm_group_by, so the stats come back as one row per value of that field."""
+    return {
+        "table": info["table"], "query": sn_query.split_group_by(info["query"])[0], "token": token,
+        "groupBy": info["group_by"] if group_by is None else group_by,
+    }
+
+
+def _stats_count(text: str, group_by: str) -> int:
+    """The count in a stats response: the number of records, or with `group_by` the number of distinct
+    values of that field (one row per value; records without a value are not counted)."""
+    result = json.loads(text)["result"]
+    if not group_by:
+        return int(result["stats"]["count"])
+    if not isinstance(result, list):
+        raise ValueError("unexpected grouped stats")
+    return sum(1 for row in result if any(g.get("value") for g in row.get("groupby_fields") or []))
 
 
 def _session_file() -> str:
@@ -364,7 +385,10 @@ async def _count_one(page, holder: dict, url: str) -> dict:
         handler = lambda r: asyncio.create_task(_capture_list_count(r, captured))  # noqa: E731
         page.on("response", handler)
     try:
-        return await _count_page(page, holder, url, info, captured)
+        res = await _count_page(page, holder, url, info, captured)
+        if info["group_by"] and not res.get("error"):
+            res["distinct"] = info["group_by"]
+        return res
     finally:
         if handler:
             page.remove_listener("response", handler)
@@ -380,11 +404,9 @@ async def _count_page(page, holder: dict, url: str, info: dict, captured: list) 
     rest_count = None
     rest_err = ""
     try:
-        res = await page.evaluate(
-            _JS_STATS, {"table": info["table"], "query": info["query"], "token": token}
-        )
+        res = await page.evaluate(_JS_STATS, _stats_args(info, token))
         if res["status"] == 200:
-            rest_count = int(json.loads(res["text"])["result"]["stats"]["count"])
+            rest_count = _stats_count(res["text"], info["group_by"])
             if rest_count > 0:
                 return {"url": url, "count": rest_count, "source": "rest"}
             # The stats API silently returns 0 when the query uses a field the API user can't read
@@ -405,6 +427,10 @@ async def _count_page(page, holder: dict, url: str, info: dict, captured: list) 
         captured.clear()
         await _open(page, url)
         n = await _read_page_count(page, info, captured, tries=30)
+    if info["group_by"] and n:
+        # The page shows records, not distinct values, so it can't confirm (or replace) a distinct count.
+        return {"url": url, "count": None, "source": None,
+                "error": f"统计接口读不到这条链接的条件，无法按 {info['group_by']} 去重（页面显示 {n} 条记录）"}
     if n is not None:
         return {"url": url, "count": n, "source": "dom"}
     if rest_count is not None:
@@ -558,19 +584,19 @@ def _emit_result(res: dict) -> None:
     print(f"RESULT:{json.dumps(res, ensure_ascii=False)}", flush=True)
 
 
-async def _rest_count_fast(page, token, info: dict):
+async def _rest_count_fast(page, token, info: dict, group_by: str | None = None):
     """One stats REST call on the page we're already on (no navigation). Returns the int count (may be 0),
-    or None when the call can't be used (non-200 or malformed) so the caller falls back to the page read."""
+    or None when the call can't be used (non-200 or malformed) so the caller falls back to the page read.
+    `group_by` overrides the link's own ^GROUPBY ('' counts records)."""
+    args = _stats_args(info, token, group_by)
     try:
-        res = await page.evaluate(
-            _JS_STATS, {"table": info["table"], "query": info["query"], "token": token}
-        )
+        res = await page.evaluate(_JS_STATS, args)
     except Exception:
         return None
     if res["status"] != 200:
         return None
     try:
-        return int(json.loads(res["text"])["result"]["stats"]["count"])
+        return _stats_count(res["text"], args["groupBy"])
     except (ValueError, KeyError, TypeError):
         return None
 
@@ -580,14 +606,16 @@ _MAX_RECORDS = 5000
 
 
 async def _fetch_records(page, token, info: dict, expected: int):
-    """All (number, short_description) records of the list through the table API; (records, None) or
-    (None, reason). Fails when fewer records come back than the stats count (e.g. an ACL hides some)."""
+    """All (number, short_description) records of the list through the table API, plus the field the link
+    groups by; (records, None) or (None, reason). Fails when fewer records come back than the stats count
+    (e.g. an ACL hides some)."""
     records: list = []
+    fields = ",".join(["number", "short_description", *([info["group_by"]] if info["group_by"] else [])])
     try:
         while len(records) < min(expected, _MAX_RECORDS):
             res = await page.evaluate(_JS_RECORDS, {
-                "table": info["table"], "query": info["query"], "token": token,
-                "offset": len(records), "limit": _RECORD_PAGE,
+                "table": info["table"], "query": sn_query.split_group_by(info["query"])[0], "token": token,
+                "offset": len(records), "limit": _RECORD_PAGE, "fields": fields,
             })
             if res["status"] != 200:
                 return None, f"读取记录失败（接口返回 {res['status']}）"
@@ -602,10 +630,24 @@ async def _fetch_records(page, token, info: dict, expected: int):
     return records, None
 
 
+def _field_value(record: dict, field: str) -> str:
+    value = record.get(field)
+    if isinstance(value, dict):
+        value = value.get("value")
+    return str(value or "")
+
+
 async def _apply_exclusions(page, token, info: dict, res: dict, terms: list) -> None:
     """Replace the REST count in `res` by the number of records whose customer is not in `terms`, and attach
-    the classified records for review. When the records can't be read the count is left as is and flagged."""
-    total = res["count"]
+    the classified records for review. When the records can't be read the count is left as is and flagged.
+    For a distinct count (link with ^GROUPBY) the result is the number of distinct values among the records
+    that are kept; the records themselves are not attached, as a correction by ticket doesn't map to it."""
+    group_by = info["group_by"]
+    # `count` of a distinct count is the number of values; the records to read are the rows behind them.
+    total = await _rest_count_fast(page, token, info, group_by="") if group_by else res["count"]
+    if not total:
+        res.update(exclusion="skipped", note="读不到记录数，未应用客户排除")
+        return
     if total > _MAX_RECORDS:
         res.update(exclusion="skipped", note=f"记录数超过 {_MAX_RECORDS}，未应用客户排除")
         return
@@ -615,6 +657,13 @@ async def _apply_exclusions(page, token, info: dict, res: dict, terms: list) -> 
         res.update(exclusion="skipped", note=f"{reason}，未应用客户排除")
         return
     items = sn_exclusions.classify(records, terms)
+    if group_by:
+        kept = {_field_value(r, group_by) for r, it in zip(records, items) if not it["excluded"]} - {""}
+        res.update(
+            exclusion="applied", count=len(kept),
+            note=f"{sum(1 for i in items if i['excluded'])} / {len(items)} 条记录被客户排除，不提供明细",
+        )
+        return
     res.update(
         exclusion="applied", total=len(items), count=sum(1 for i in items if not i["excluded"]),
         items=items[: sn_exclusions.MAX_ITEMS],
@@ -652,6 +701,8 @@ async def cmd_count(urls: list[str], terms: list | None = None) -> None:
                     n = await _rest_count_fast(page, token, info)
                     if n is not None and n > 0:
                         fast = {"url": url, "count": n, "source": "rest"}
+                        if info["group_by"]:
+                            fast["distinct"] = info["group_by"]
                         if terms:
                             await _apply_exclusions(page, token, info, fast, terms)
                 if fast is not None:

@@ -35,7 +35,7 @@
   - 栏里的「试一试」可以粘贴 short description，按文本框里的名单（未保存也行）看结果，不需要连接 ServiceNow。
   - 匹配逻辑在 `app/core/sn_exclusions.py`，测试 `test_sn_exclusions.py`。导入/导出（迁移）暂不包含排除名单。
 - **单元格引用与公式**：编辑内容时，单元格可以填普通 URL，也可以引用常用链接：输入 `=` 开头的公式 `=[PB]+[PR]`（`[缩写]` 是链接上设置的缩写，支持加法、括号、整数；带 `"文本"` 时按拼接，如 `=[BURE] + "+" + [RURE]` 显示 `12+7`），或用 🔖 按钮整格引用某条链接。设计见 [link-references.md](link-references.md)。
-- **组合条件**：常用链接里的「组合」可以把几条链接的筛选条件勾选后重组成新链接，经典或 simplelist 格式任选，见 [condition-composer.md](condition-composer.md)。
+- **组合条件**：常用链接里的「组合」可以把几条链接的筛选条件勾选后重组成新链接，经典或 simplelist 格式任选，见 [condition-composer.md](condition-composer.md)。条件库里的 OR 组可以直接增删项，见 [or-group-editor.md](or-group-editor.md)（含第二期计划）。
 - **导入 / 导出（迁移）**：标签栏的「⇅ 迁移」可把统计表、常用链接、条件库导出成一个 JSON 文件，在另一台电脑上导入（也可直接把文件拖进页面），说明见 [migrate.md](migrate.md)。
 - **数字来源与可信度**：数字悬停显示来源（REST 接口 / 页面）。REST 返回 0、页面又没能确认时显示橙色的 `0 ⚠`，说明见 [count-consistency-check.md](count-consistency-check.md)。
 - **登录身份**：页面顶部的下拉框。每个身份有独立的 Edge 数据目录和 cookie 文件，可添加、重命名、删除、清除登录状态、重新检查登录，并显示当前登录的用户名。数字缓存（浏览器 `localStorage`，key `sn_counts:<身份id>`）按身份分开。表格定义（链接）在各身份之间共用。
@@ -71,7 +71,8 @@ stdout：
 - `GET/POST /api/servicenow/links`：读取/保存收藏列表 `{links:[{id,name,url,note,alias}]}`。只接受 `https://*.service-now.com`，最多 200 条；缩写只能含字母、数字、下划线、不以数字开头、最长 20 位，同一用户下不区分大小写、不能重复。
 - `GET /api/servicenow/migrate/export`、`POST /api/servicenow/migrate/preview`、`POST /api/servicenow/migrate/import`：迁移，见 [migrate.md](migrate.md)。
 - `POST /api/servicenow/migrate/rehost/preview`、`POST /api/servicenow/migrate/rehost`：把旧域名的链接迁移到新平台域名，见 [../servicenow-servicecentral/README.md](../servicenow-servicecentral/README.md)。
-- `GET /api/servicenow/links/conditions`、`POST /api/servicenow/links/build`、`POST /api/servicenow/links/condition-names`，以及条件库的 `/api/servicenow/conditions`（含 `/delete`、`/cleanup`、`/import/preview`、`/import`）：组合条件与条件库，见 [condition-composer.md](condition-composer.md)。
+- `POST /api/servicenow/links/distinct {url, field}`：把链接改写成“按字段去重计数”（在 query 末尾加 `^GROUPBY<field>`，`field` 为空则去掉），返回 `{url, field}`。详见下面“去重计数”。
+- `GET /api/servicenow/links/conditions`、`POST /api/servicenow/links/build`、`POST /api/servicenow/links/condition-names`，以及条件库的 `/api/servicenow/conditions`（含 `/delete`、`/cleanup`、`/replace`、`/value-options`、`/import/preview`、`/import`）：组合条件与条件库，见 [condition-composer.md](condition-composer.md)。
 
 登录身份（均按当前软件用户隔离）：
 
@@ -98,6 +99,19 @@ URL 形如 `.../x/dsva2/<app>/simplelist/<表名>/params/list-title/<标题>/que
 3. REST 失败，**或返回 0** 时，读页面自己显示的数字：经典页读 `gsft_main` 里列表表格的 `grand_total_rows`；simplelist 优先取页面自己的 GraphQL 响应（`nowRecordListConnected` 的 `layoutQuery.count`），取不到再读列表标题后面的数字徽章（会穿透 shadow DOM，对页面改版较脆弱）。REST 返回 0 也要确认，是因为 query 含 `sys_tags` 等 REST 不可读的字段时，stats 接口会静默返回 0（见 [filters.md](filters.md)、[count-consistency-check.md](count-consistency-check.md)）。
 
 已验证：REST 结果 13，与页面徽章一致。
+
+### 去重计数（按字段去重）
+
+默认数的是记录行数。例如 EDIC Task 表里一行是一个 EDIT，同一个 EDIC 有多行。链接 query 带 `^GROUPBY<字段>`（如 `^GROUPBYedi_case`）时，改数这个字段的**不同值个数**：
+
+- 在“常用链接”的添加/编辑里填“去重字段”，或手动在 query 末尾加 `^GROUPBYedi_case`；直接填进表格单元格的链接同样生效，公式 `[别名]` 引用的链接也一样。
+- worker 把 `^GROUPBY` 从 query 里拿出来，改用 `/api/now/stats/<表>?sysparm_count=true&sysparm_group_by=<字段>&sysparm_query=…`，每个值一行，数行数；字段为空的记录不计入。结果多一个 `distinct: <字段>`。
+- REST 返回 0 或失败时，页面上的数字是记录数，不能用来确认去重数：页面显示有记录就报错“无法去重”，显示 0 才按 0。
+- 开了客户排除时，先取回记录（含该字段）再排除，数的是“没被排除的记录里该字段的不同值个数”。这时不提供复核明细（`items`），也没法按工单号纠正，`note` 里写了被排除的记录数。
+- 多条链接在公式里相加时，每条链接各自去重，同一个值同时出现在两条链接里会被算两次。
+- 去重在条件库里是一个**条件**，和 `state=1` 一样：`GROUPBY<字段>`，显示为“按 EDI Case 去重计数”，归在“去重计数”分组，有勾选框和“被哪些链接使用”。勾上它生成的链接就带 `^GROUPBY<字段>`，不勾就是普通计数；每次只能选一个，选另一个会替换。“组合条件”(⊞) 里同样列出这个条件，链接已启用的是勾上的，取消勾选再保存就关掉去重。
+- 从链接导入时，Workspace 里设的 Group by（链接里的 `^GROUPBY`）会作为这个条件出现在导入列表里，只有分组、没有筛选条件的链接也能导入。条件库里点“新增条件”输入 `GROUPBYedi_case` 也可以。
+- 常用链接的添加/编辑里的“去重字段”是同一件事的快捷方式，直接改这条链接。
 
 当前用户通过 `/api/now/ui/user/current_user` 读取（返回 `user_name`、`user_display_name`），见 [experiments.md](experiments.md)。
 

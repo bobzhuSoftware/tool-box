@@ -261,6 +261,15 @@
 .sn-lib-edit input { padding: 0.3rem 0.5rem; font-size: 0.85rem; }
 .sn-lib-raw { font-size: 0.75rem; color: #666; word-break: break-all; }
 .sn-lib-edit-actions { display: flex; gap: 0.4rem; }
+.sn-lib-terms-head { font-size: 0.8rem; color: #555; display: flex; align-items: center; gap: 0.5rem; }
+.sn-lib-changed { color: #b45309; font-weight: 600; }
+.sn-lib-terms { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.1rem; }
+.sn-lib-terms li { display: flex; align-items: center; gap: 0.4rem; font-size: 0.85rem; }
+.sn-lib-term-or { width: 1.2rem; color: #888; text-align: right; flex: none; }
+.sn-lib-term-label { flex: 1; word-break: break-all; }
+.sn-lib-term-add { display: flex; gap: 0.4rem; align-items: center; }
+.sn-lib-term-add input { flex: 1; min-width: 0; }
+.sn-lib-term-add select { padding: 0.3rem; font-size: 0.85rem; max-width: 10rem; }
 .sn-lib-right .sn-comp-sec { margin-top: 0; }
 
 .sn-busy { display: flex; flex-direction: column; gap: 0.2rem; margin-bottom: 0.9rem; padding: 0.6rem 0.8rem; border: 1px solid #c7d2fe; border-left: 4px solid #6366f1; border-radius: 8px; background: #eef2ff; color: #333; font-size: 0.9rem; }

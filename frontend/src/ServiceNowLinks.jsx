@@ -3,13 +3,13 @@ import { createPortal } from 'react-dom'
 import LinkComposer from './LinkComposer'
 import ConditionLibrary from './ConditionLibrary'
 import { linkKind, KIND_LABEL } from './useSnLinks'
-import { isServiceNowHost, HOST_PROBLEM } from './serviceNowUtils'
+import { isServiceNowHost, HOST_PROBLEM, distinctOf } from './serviceNowUtils'
 
 const OPEN_KEY = 'sn_links_open'
 const KIND_KEY = 'sn_links_kind'
 const MAX_LINKS = 200
 
-const emptyDraft = { name: '', url: '', note: '', alias: '' }
+const emptyDraft = { name: '', url: '', note: '', alias: '', distinct: '' }
 
 const ALIAS_RE = /^[A-Za-z_][A-Za-z0-9_]{0,19}$/
 
@@ -98,7 +98,7 @@ function ServiceNowLinks({ store, usageCount }) {
   const startEdit = (link) => {
     setComposingId(null)
     setEditingId(link.id)
-    setDraft({ name: link.name, url: link.url, note: link.note, alias: link.alias || '' })
+    setDraft({ name: link.name, url: link.url, note: link.note, alias: link.alias || '', distinct: distinctOf(link.url) })
     setError('')
   }
 
@@ -110,7 +110,13 @@ function ServiceNowLinks({ store, usageCount }) {
   const submit = async () => {
     const problem = urlProblem(draft.url)
     if (problem) { setError(problem); return }
-    const url = draft.url.trim()
+    let url = draft.url.trim()
+    const distinct = draft.distinct.trim()
+    if (distinct !== distinctOf(url)) {
+      const res = await store.api('/api/servicenow/links/distinct', 'POST', { url, field: distinct })
+      if (!res.ok) { setError(res.error); return }
+      url = res.data.url
+    }
     const alias = draft.alias.trim()
     if (alias && !ALIAS_RE.test(alias)) {
       setError('缩写只能包含字母、数字、下划线，不能以数字开头，最长 20 个字符')
@@ -218,7 +224,7 @@ function ServiceNowLinks({ store, usageCount }) {
         <span>链接</span>
         <input
           value={draft.url}
-          onChange={(e) => setDraft({ ...draft, url: e.target.value })}
+          onChange={(e) => setDraft({ ...draft, url: e.target.value, distinct: distinctOf(e.target.value) || draft.distinct })}
           onBlur={() => {
             if (!draft.name.trim()) {
               const guess = guessName(draft.url)
@@ -245,6 +251,15 @@ function ServiceNowLinks({ store, usageCount }) {
           onChange={(e) => setDraft({ ...draft, alias: e.target.value })}
           placeholder="可选，公式里用 [缩写] 引用，如 PB"
           maxLength={20}
+        />
+      </label>
+      <label className="sn-field">
+        <span>去重字段</span>
+        <input
+          value={draft.distinct}
+          onChange={(e) => setDraft({ ...draft, distinct: e.target.value })}
+          placeholder="可选，如 edi_case：统计该字段不同值的个数，而不是记录数"
+          maxLength={100}
         />
       </label>
       <label className="sn-field">
@@ -338,6 +353,7 @@ function ServiceNowLinks({ store, usageCount }) {
                     </a>
                     {l.alias && <span className="sn-links-alias" title="公式里用 [缩写] 引用">[{l.alias}]</span>}
                     <span className={`sn-kind sn-kind-${linkKind(l.url)}`}>{KIND_LABEL[linkKind(l.url)]}</span>
+                    {distinctOf(l.url) && <span className="sn-links-alias" title="按该字段的不同值计数，而不是记录数">去重 {distinctOf(l.url)}</span>}
                   </div>
                   {l.note && <span className="sn-links-note" title={l.note}>{l.note}</span>}
                 </div>
@@ -388,6 +404,7 @@ function ServiceNowLinks({ store, usageCount }) {
               api={store.api}
               stream={store.stream}
               onSave={saveFromLibrary}
+              onLinksChanged={store.reload}
               onClose={() => setLibraryOpen(false)}
             />
           </div>

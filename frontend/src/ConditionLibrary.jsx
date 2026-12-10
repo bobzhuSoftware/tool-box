@@ -5,8 +5,9 @@ const ALIAS_RE = /^[A-Za-z_][A-Za-z0-9_]{0,19}$/
 const FORMAT_KEY = 'sn_library_format'
 
 const STATUS_FILTERS = [['all', '全部'], ['selected', '已选'], ['used', '已使用'], ['unused', '未使用']]
-const TYPE_FILTERS = [['all', '全部'], ['eq', '＝'], ['ne', '≠'], ['other', '包含/其他'], ['or', 'OR 组'], ['tag', '标签']]
+const TYPE_FILTERS = [['all', '全部'], ['eq', '＝'], ['ne', '≠'], ['other', '包含/其他'], ['or', 'OR 组'], ['tag', '标签'], ['group', '去重']]
 const OTHER_GROUP = '其他 / OR 组'
+const DISTINCT_GROUP = '去重计数'
 const SOURCE_LABEL = { link: '链接', import: '导入', manual: '手动' }
 const SOURCE_HINT = {
   link: '从已保存的链接自动收录',
@@ -15,6 +16,7 @@ const SOURCE_HINT = {
 }
 
 const typeOf = (c) => {
+  if (c.op === 'GROUPBY') return 'group'
   if (c.raw.includes('^')) return 'or'
   if (c.field === 'sys_tags') return 'tag'
   if (c.op === '=') return 'eq'
@@ -25,7 +27,7 @@ const typeOf = (c) => {
 // Manages every condition collected from the saved links and builds new links straight from them.
 // `links` are the saved links, `api` is useSnLinks().api, and `onSave(entry)` saves a built link,
 // resolving to an error message or ''.
-function ConditionLibrary({ links, api, stream, onSave, onClose }) {
+function ConditionLibrary({ links, api, stream, onSave, onLinksChanged, onClose }) {
   const [data, setData] = useState(null) // { conditions, tables }
   const [loadError, setLoadError] = useState('')
   const [error, setError] = useState('')
@@ -41,6 +43,11 @@ function ConditionLibrary({ links, api, stream, onSave, onClose }) {
   const [editing, setEditing] = useState(null) // raw of the condition being edited
   const [editName, setEditName] = useState('')
   const [editNote, setEditNote] = useState('')
+  const [editTerms, setEditTerms] = useState([]) // [{ raw, label, field }] of the condition being edited
+  const [termInput, setTermInput] = useState('')
+  const [termField, setTermField] = useState('')
+  const [termOptions, setTermOptions] = useState({}) // `${table}|${field}` -> [{ value, name }]
+  const [editBusy, setEditBusy] = useState(false)
   const [adding, setAdding] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
   const [importText, setImportText] = useState('')
@@ -87,7 +94,7 @@ function ConditionLibrary({ links, api, stream, onSave, onClose }) {
   const inTable = useMemo(() => (data?.conditions || []).filter((c) => c.table === table), [data, table])
   const byRaw = useMemo(() => new Map(inTable.map((c) => [c.raw, c])), [inTable])
 
-  const groupOf = (c) => c.field || OTHER_GROUP
+  const groupOf = (c) => (c.op === 'GROUPBY' ? DISTINCT_GROUP : c.field || OTHER_GROUP)
 
   const filtersActive = !!(search.trim() || statusFilter !== 'all' || typeFilter !== 'all' || sourceFilter !== 'all' || fieldFilter || linkFilter)
 
@@ -176,6 +183,11 @@ function ConditionLibrary({ links, api, stream, onSave, onClose }) {
       setSelected(selected.filter((r) => r !== cond.raw))
       return
     }
+    if (cond.op === 'GROUPBY') {
+      // A link counts distinct values of one field only, so choosing another one replaces the chosen one.
+      setSelected([...selected.filter((r) => byRaw.get(r)?.op !== 'GROUPBY'), cond.raw])
+      return
+    }
     const clash = selected.map((r) => byRaw.get(r)).filter((c) => c && conflicts(c, cond))
     if (clash.length) {
       const names = clash.map((c) => `「${c.label}」`).join('、')
@@ -186,18 +198,147 @@ function ConditionLibrary({ links, api, stream, onSave, onClose }) {
     setSelected([...selected, cond.raw])
   }
 
+  const loadOptions = async (tbl, field) => {
+    const res = await api(`/api/servicenow/conditions/value-options?table=${encodeURIComponent(tbl)}&field=${encodeURIComponent(field)}`)
+    if (res.ok) setTermOptions((o) => ({ ...o, [`${tbl}|${field}`]: res.data.options }))
+  }
+
   const startEdit = (c) => {
     setEditing(c.raw)
     setEditName(c.custom ? c.label : '')
     setEditNote(c.note || '')
+    setEditTerms(c.op === 'GROUPBY' ? [] : c.terms || [])
+    setTermInput('')
+    const fields = [...new Set((c.terms || []).map((t) => t.field).filter(Boolean))]
+    setTermField(fields[0] || '')
+    // Names are only stored for plain (not dot-walked) fields.
+    fields.filter((f) => !f.includes('.')).forEach((f) => loadOptions(c.table, f))
     setError('')
   }
+
+  const joinTerms = (terms) => terms.map((t, i) => (i ? `OR${t.raw}` : t.raw)).join('^')
+
+  const addTerm = (c) => {
+    setError('')
+    const text = termInput.trim()
+    if (!text) return
+    const hit = (termOptions[`${c.table}|${termField}`] || []).find((o) => o.name.toLowerCase() === text.toLowerCase())
+    let term
+    if (hit) {
+      const sample = editTerms.find((t) => t.field === termField && t.label.includes(' = '))
+      term = { raw: `${termField}=${hit.value}`, field: termField, label: `${sample ? sample.label.split(' = ')[0] : termField} = ${hit.name}` }
+    } else if (/^(?!OR)[a-z_][a-z0-9_.]*(?:!=|>=|<=|=|>|<|[A-Z])/.test(text) && !text.includes('^')) {
+      term = { raw: text, field: text.match(/^[a-z_][a-z0-9_.]*/)[0], label: text }
+    } else {
+      setError('没有找到这个名字。可以先点「读取名称」，或直接输入条件项原文，如 assigned_to=<sys_id>')
+      return
+    }
+    if (editTerms.some((t) => t.raw === term.raw)) { setError('这一项已经在条件里了'); return }
+    setEditTerms([...editTerms, term])
+    setTermInput('')
+  }
+
+  const removeTerm = (i) => setEditTerms(editTerms.filter((_, k) => k !== i))
 
   const saveEdit = async (c) => {
     const res = await api('/api/servicenow/conditions', 'POST', { table: c.table, raw: c.raw, name: editName, note: editNote })
     if (!res.ok) { setError(res.error); return }
     setData(res.data)
     setEditing(null)
+  }
+
+  // replace: the condition (and every link using it) becomes the edited one; copy: it is added as a new condition.
+  const applyTerms = async (c, mode) => {
+    const newRaw = joinTerms(editTerms)
+    if (mode === 'replace' && c.used_by.length
+      && !window.confirm(`替换后，使用这个条件的 ${c.used_by.length} 条链接会同步改写（链接 id 不变，表格和公式里的引用不受影响）：\n${c.used_by.map((u) => `· ${u.name}`).join('\n')}\n\n继续？`)) return
+    setEditBusy(true)
+    const res = await api('/api/servicenow/conditions/replace', 'POST', {
+      table: c.table, raw: c.raw, new_raw: newRaw, mode, name: editName, note: editNote,
+    })
+    setEditBusy(false)
+    if (!res.ok) { setError(res.error); return }
+    setError('')
+    setData(res.data.library)
+    setEditing(null)
+    if (mode === 'replace') setSelected((s) => [...new Set(s.map((r) => (r === c.raw ? newRaw : r)))])
+    if (res.data.links_updated) onLinksChanged?.()
+    setInfo(mode === 'replace'
+      ? `已替换条件${res.data.links_updated ? `，同步改写了 ${res.data.links_updated} 条链接` : ''}。新加入的人员如果显示成 ID，请点「读取名称」`
+      : '已另存为新条件。新加入的人员如果显示成 ID，请点「读取名称」')
+  }
+
+  const renderEditor = (c) => {
+    const newRaw = joinTerms(editTerms)
+    const changed = editTerms.length > 0 && newRaw !== c.raw
+    const fields = [...new Set(editTerms.map((t) => t.field).filter(Boolean))]
+    const options = (termOptions[`${c.table}|${termField}`] || []).filter((o) => !editTerms.some((t) => t.raw === `${termField}=${o.value}`))
+    return (
+      <div className="sn-lib-edit">
+        <code className="sn-lib-raw">{c.raw_display || c.raw}</code>
+        {c.raw_display && c.raw_display !== c.raw && (
+          <button className="btn-outline btn-sm" onClick={() => copyRaw(c.raw)} title="显示的文字里 ID 已换成名称，不能直接当条件用；这里复制真实的条件原文">
+            {rawCopied === c.raw ? '已复制' : '复制原文'}
+          </button>
+        )}
+        {c.op !== 'GROUPBY' && (
+        <>
+        <div className="sn-lib-terms-head">
+          {editTerms.length > 1 ? `${editTerms.length} 项，满足其中任意一项（OR）` : '单个条件，可以在下面加 OR 项'}
+          {changed && <span className="sn-lib-changed">已修改，还没保存</span>}
+        </div>
+        <ul className="sn-lib-terms">
+          {editTerms.map((t, i) => (
+            <li key={t.raw} title={t.raw}>
+              <span className="sn-lib-term-or">{i ? '或' : ''}</span>
+              <span className="sn-lib-term-label">{t.label}</span>
+              <button
+                className="sn-link-act sn-danger"
+                title={editTerms.length > 1 ? '去掉这一项' : '至少保留一项；整个条件请用条件库的删除'}
+                aria-label="去掉这一项"
+                disabled={editTerms.length <= 1}
+                onClick={() => removeTerm(i)}
+              >✕</button>
+            </li>
+          ))}
+        </ul>
+        <div className="sn-lib-term-add">
+          {fields.length > 1 && (
+            <select value={termField} onChange={(e) => setTermField(e.target.value)} aria-label="按哪个字段查找名字">
+              {fields.map((f) => <option key={f} value={f}>{f}</option>)}
+            </select>
+          )}
+          <input
+            list="sn-lib-term-options"
+            value={termInput}
+            onChange={(e) => setTermInput(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') addTerm(c) }}
+            placeholder={options.length ? '输入名字搜索，或条件项原文，如 assigned_to=<sys_id>' : '条件项原文，如 assigned_to=<sys_id>（还没有读到名称）'}
+          />
+          <datalist id="sn-lib-term-options">
+            {options.map((o) => <option key={o.value} value={o.name} />)}
+          </datalist>
+          <button className="btn-outline btn-sm" onClick={() => addTerm(c)} disabled={!termInput.trim()}>＋ 添加 OR 项</button>
+        </div>
+        </>
+        )}
+        <input value={editName} onChange={(e) => setEditName(e.target.value)} placeholder="显示名称（留空恢复默认）" maxLength={100} />
+        <input value={editNote} onChange={(e) => setEditNote(e.target.value)} placeholder="备注（可选）" maxLength={500} />
+        <div className="sn-lib-edit-actions">
+          {changed ? (
+            <>
+              <button className="btn-primary btn-sm" disabled={editBusy} onClick={() => applyTerms(c, 'replace')}>
+                {c.used_by.length ? `替换并更新 ${c.used_by.length} 条链接` : '替换原条件'}
+              </button>
+              <button className="btn-outline btn-sm" disabled={editBusy} onClick={() => applyTerms(c, 'copy')} title="原条件和使用它的链接都不变">另存为新条件</button>
+            </>
+          ) : (
+            <button className="btn-primary btn-sm" onClick={() => saveEdit(c)}>保存</button>
+          )}
+          <button className="btn-outline btn-sm" onClick={() => setEditing(null)}>取消</button>
+        </div>
+      </div>
+    )
   }
 
   const submitNew = async () => {
@@ -616,22 +757,7 @@ function ConditionLibrary({ links, api, stream, onSave, onClose }) {
                       <ul className="sn-comp-list">
                         {g.items.map((c) => (
                 <li key={c.raw} className="sn-lib-item">
-                  {editing === c.raw ? (
-                    <div className="sn-lib-edit">
-                      <code className="sn-lib-raw">{c.raw_display || c.raw}</code>
-                      {c.raw_display && c.raw_display !== c.raw && (
-                        <button className="btn-outline btn-sm" onClick={() => copyRaw(c.raw)} title="显示的文字里 ID 已换成名称，不能直接当条件用；这里复制真实的条件原文">
-                          {rawCopied === c.raw ? '已复制' : '复制原文'}
-                        </button>
-                      )}
-                      <input value={editName} onChange={(e) => setEditName(e.target.value)} placeholder="显示名称（留空恢复默认）" maxLength={100} />
-                      <input value={editNote} onChange={(e) => setEditNote(e.target.value)} placeholder="备注（可选）" maxLength={500} />
-                      <div className="sn-lib-edit-actions">
-                        <button className="btn-primary btn-sm" onClick={() => saveEdit(c)}>保存</button>
-                        <button className="btn-outline btn-sm" onClick={() => setEditing(null)}>取消</button>
-                      </div>
-                    </div>
-                  ) : (
+                  {editing === c.raw ? renderEditor(c) : (
                     <>
                       <label title={c.raw_display || c.raw}>
                         <input type="checkbox" checked={selected.includes(c.raw)} onChange={() => toggle(c)} />

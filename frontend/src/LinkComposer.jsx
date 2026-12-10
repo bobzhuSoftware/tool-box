@@ -73,6 +73,11 @@ function LinkComposer({ base, links, api, onSave, onUpdate, onCancel }) {
       setSelected(selected.filter((r) => r !== cond.raw))
       return
     }
+    if (cond.op === 'GROUPBY') {
+      // A link counts distinct values of one field only, so choosing another one replaces the chosen one.
+      setSelected([...selected.filter((r) => byRaw.get(r)?.op !== 'GROUPBY'), cond.raw])
+      return
+    }
     const clash = selected.map((r) => byRaw.get(r)).filter((c) => c && conflicts(c, cond))
     if (clash.length) {
       const names = clash.map((c) => `「${c.label}」`).join('、')

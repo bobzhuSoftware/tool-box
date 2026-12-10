@@ -104,6 +104,20 @@ export const exclusionTitle = (v, overrides) => {
 }
 
 const SOURCE_NAMES = { rest: 'REST 接口', dom: '页面' }
+
+// "counted by distinct edi_case (3 / 9 records excluded...)" tooltip of a distinct count, or ''.
+export const distinctTitle = (v) => (v.distinct ? `按 ${v.distinct} 去重${v.note ? `（${v.note}）` : ''}` : '')
+
+// The field a link counts distinct values of: the ^GROUPBY<field> of its query, which is percent-encoded
+// once in a simplelist link and twice in a classic one. '' when the link counts records.
+export const distinctOf = (url) => {
+  let s = url || ''
+  for (let i = 0; i < 2; i += 1) {
+    try { s = decodeURIComponent(s) } catch { break }
+  }
+  const m = s.match(/\^GROUPBY([a-z_][a-z0-9_.]*)/)
+  return m ? m[1] : ''
+}
 export const sourceSuffix = (source) => (SOURCE_NAMES[source] ? `（${SOURCE_NAMES[source]}）` : '')
 export const UNCONFIRMED_HINT = 'REST 返回 0，页面未能确认，数字可能不准，请在 ServiceNow 里核对'
 

@@ -14,7 +14,7 @@ import useSnExclusions from './useSnExclusions'
 import {
   emptyCounts, countsKey, loadCounts, cellKey, removeIndex, removeSumIndex,
   urlProblem, shortError, sourceSuffix, UNCONFIRMED_HINT, formatUpdated,
-  overrideMap, effectiveCount, exclusionTitle,
+  overrideMap, effectiveCount, exclusionTitle, distinctTitle,
 } from './serviceNowUtils'
 import './ServiceNowTables.css'
 
@@ -629,13 +629,13 @@ function ServiceNowTables({ token, onAuthError }) {
               })
             }
             if (event.type === 'result') {
-              const { url, count, error, source, unconfirmed, exclusion, note, total, items } = event.data
+              const { url, count, error, source, unconfirmed, exclusion, note, total, items, distinct } = event.data
               setPending((prev) => { const n = new Set(prev); n.delete(url); return n })
               setCounts((prev) => {
                 const next = {
                   values: {
                     ...prev.values,
-                    [url]: error ? { error } : { count, source, unconfirmed: !!unconfirmed, exclusion, note, total, items },
+                    [url]: error ? { error } : { count, source, unconfirmed: !!unconfirmed, exclusion, note, total, items, distinct },
                   },
                   at: new Date().toISOString(),
                 }
@@ -711,7 +711,7 @@ function ServiceNowTables({ token, onAuthError }) {
     const values = entries
       .map(([, v]) => {
         const cv = counts.values[v.url]
-        return `[${v.alias}] = ${effectiveCount(cv, overrides)}${sourceSuffix(cv.source)}${cv.items ? `（${exclusionTitle(cv, overrides)}）` : ''}`
+        return `[${v.alias}] = ${effectiveCount(cv, overrides)}${sourceSuffix(cv.source)}${cv.items ? `（${exclusionTitle(cv, overrides)}）` : ''}${cv.distinct ? `（${distinctTitle(cv)}）` : ''}`
       })
       .join('\n')
     const title = [expr, values, unconfirmedDetail].filter(Boolean).join('\n')
@@ -734,7 +734,7 @@ function ServiceNowTables({ token, onAuthError }) {
     if (v.exclusion === 'skipped') return { kind: 'unconfirmed', text: `${v.count} ⚠`, value: v.count, url, title: `⚠ ${v.note}` }
     if (v.unconfirmed) return { kind: 'unconfirmed', text: `${v.count} ⚠`, value: v.count, url, title: UNCONFIRMED_HINT }
     const count = effectiveCount(v, overrides)
-    const title = `数据来源${sourceSuffix(v.source) || '：未知'}${v.items ? `\n${exclusionTitle(v, overrides)}` : ''}`
+    const title = `数据来源${sourceSuffix(v.source) || '：未知'}${v.items ? `\n${exclusionTitle(v, overrides)}` : ''}${v.distinct ? `\n${distinctTitle(v)}` : ''}`
     return { kind: 'count', text: String(count), value: count, url, title, reviewUrls: v.items ? [url] : [], excludedCount: v.items ? v.total - count : null }
   }
 
