@@ -480,27 +480,47 @@ async def _open_chat(page, chat_id: str, chat_name: str) -> bool:
     return True
 
 
-async def _scrape_messages(page, stop_before: str = "") -> list[dict]:
-    """Scroll the message pane to the top to load all history, collecting
+async def _scrape_messages(page, stop_before: str = "", end_before: str = "") -> list[dict]:
+    """Scroll the message pane upward to load history, collecting
     messages as we go (the pane virtualizes, so we merge by signature).
 
     If ``stop_before`` (a 'YYYY-MM-DD' or 'YYYY-MM-DDTHH:mm' local bound) is
     given, stop scrolling once we've loaded a message OLDER than that bound —
     since we scroll newest→oldest, everything on/after it is already loaded, so
-    there's no need to keep scrolling through the entire (possibly huge) history."""
+    there's no need to keep scrolling through the entire (possibly huge) history.
+
+    If ``end_before`` (the end of the requested range) is given and the range is
+    far in the past, first fast-forward to it with big, collection-free scroll
+    steps, then collect gradually from there. Images are only downloaded for
+    messages inside the requested range."""
     stop_dt = _parse_bound(stop_before, is_end=False)
+    end_dt = _parse_bound(end_before, is_end=True)
+    # Range as epoch-ms (local time), matching how message ids encode send time.
+    lo_ms = stop_dt.timestamp() * 1000 if stop_dt else 0
+    hi_ms = end_dt.timestamp() * 1000 if end_dt else 0
     collected: dict[str, dict] = {}
     order = 0
+
+    def in_range(ts: str) -> bool:
+        dt = _msg_dt(ts)
+        if dt is None:
+            return True
+        if stop_dt and dt < stop_dt:
+            return False
+        if end_dt and dt > end_dt:
+            return False
+        return True
 
     async def grab():
         nonlocal order
         # Give lazily-loaded inline images a moment to finish decoding before we
         # read them — otherwise their src is still a placeholder and naturalWidth
         # is 0, so they'd be filtered out and lost once we scroll past them.
+        # Images of messages outside the requested range are skipped.
         try:
             await page.evaluate(
                 r"""
-                async () => {
+                async (rng) => {
                     const pending = [];
                     document.querySelectorAll('[data-tid="chat-pane-message"] img').forEach(im => {
                         const tidEl = im.closest('[data-tid]');
@@ -508,6 +528,13 @@ async def _scrape_messages(page, stop_before: str = "") -> list[dict]:
                         if (tid === 'emoticon-renderer') return;
                         const alt = (im.getAttribute('alt') || '').toLowerCase();
                         if (alt.includes('avatar') || alt.includes('profile')) return;
+                        const host = im.closest('[data-tid="chat-pane-message"]');
+                        const b = host && host.querySelector('[data-tid="message-body-content"], [id^="content-"]');
+                        const mm = b ? ((b.id || host.id || '') + '').match(/(\d{12,})/) : null;
+                        if (mm) {
+                            const mid = Number(mm[1]);
+                            if ((rng.lo && mid < rng.lo) || (rng.hi && mid > rng.hi)) return;
+                        }
                         const rect = im.getBoundingClientRect();
                         const w = im.naturalWidth || rect.width || 0;
                         const h = im.naturalHeight || rect.height || 0;
@@ -521,7 +548,8 @@ async def _scrape_messages(page, stop_before: str = "") -> list[dict]:
                         setTimeout(done, 4000);
                     })));
                 }
-                """
+                """,
+                {"lo": lo_ms, "hi": hi_ms},
             )
         except Exception:
             pass
@@ -628,6 +656,7 @@ async def _scrape_messages(page, stop_before: str = "") -> list[dict]:
         )
         last_author = ""
         new_fetch = []  # (key, src) pairs for images not yet downloaded
+        seen_ts = []    # timestamps of the messages currently rendered
         for r in rows:
             author = r.get("author") or last_author
             last_author = author or last_author
@@ -636,6 +665,8 @@ async def _scrape_messages(page, stop_before: str = "") -> list[dict]:
             # reliable source; fall back to the <time datetime> (UTC ISO).
             mid = r.get("mid") or 0
             ts = _ts_from_mid(mid) or _ts_to_local(r.get("ts") or "")
+            if ts:
+                seen_ts.append(ts)
             # Dedupe by the stable message id when available (avoids the same
             # message being stored twice — once timed, once untimed — which would
             # otherwise bypass date filtering).
@@ -666,7 +697,7 @@ async def _scrape_messages(page, stop_before: str = "") -> list[dict]:
             # (not a one-shot flag) so images that finish loading on a LATER
             # scroll pass are still captured instead of being lost forever.
             for s in (r.get("imgSrcs") or []):
-                if s and s not in msg["_imgseen"]:
+                if s and s not in msg["_imgseen"] and in_range(msg["ts"]):
                     msg["_imgseen"].add(s)
                     new_fetch.append((key, s))
 
@@ -721,6 +752,7 @@ async def _scrape_messages(page, stop_before: str = "") -> list[dict]:
                     continue
                 if uri and isinstance(uri, str) and uri.startswith("data:image"):
                     msg["imgs"].append(uri)
+        return seen_ts
 
     # The message pane renders lazily after the chat opens. Wait until at least
     # one message is actually present before scraping; otherwise the first grab
@@ -735,122 +767,192 @@ async def _scrape_messages(page, stop_before: str = "") -> list[dict]:
             break
         await asyncio.sleep(1)
 
-    # Initial grab, then scroll up repeatedly until history stops growing.
-    # Teams virtualizes the list, so scrollHeight can stay constant even while
-    # older messages keep loading. Track the message COUNT and the earliest
-    # loaded timestamp as the real progress signals, not height alone.
+    # Walk the thread NEWEST → OLDEST in small, real wheel steps, grabbing after
+    # each one. Teams virtualizes the list (only messages near the viewport exist
+    # in the DOM, older pages load on demand), so jumping to the top or setting
+    # scrollTop numerically skips whole stretches of history. Scrolling
+    # gradually guarantees every message passes through the viewport at least
+    # once, which also lets lazy inline images load. Because the scroll is
+    # continuous, "the oldest rendered message is older than the start bound"
+    # reliably means everything in the requested range has been captured.
+    pane_js = """
+        (delta) => {
+            const cands = [
+                document.querySelector('[data-tid="message-pane-list-viewport"]'),
+                document.querySelector('[data-tid="message-pane-list-runway"]'),
+                document.querySelector('[data-tid="message-pane-body"]'),
+            ].filter(Boolean);
+            let sc = cands[0];
+            if (!sc) {
+                const m = document.querySelector('[data-tid="chat-pane-message"]');
+                sc = m ? m.parentElement : null;
+                while (sc && sc.scrollHeight <= sc.clientHeight) sc = sc.parentElement;
+            }
+            if (!sc) return null;
+            if (delta === 'bottom') sc.scrollTop = sc.scrollHeight;
+            else if (typeof delta === 'number') sc.scrollTop = sc.scrollTop + delta;
+            const r = sc.getBoundingClientRect();
+            const top = Math.max(r.top, 0), bottom = Math.min(r.bottom, window.innerHeight);
+            return { top: sc.scrollTop, h: sc.scrollHeight, c: sc.clientHeight,
+                     x: r.left + r.width / 2, y: (top + bottom) / 2 };
+        }
+    """
+    mids_js = """
+        () => Array.from(document.querySelectorAll('[data-tid="chat-pane-message"]')).map(el => {
+            const b = el.querySelector('[data-tid="message-body-content"], [id^="content-"]');
+            const m = b ? ((b.id || el.id || '') + '').match(/(\\d{12,})/) : null;
+            return m ? Number(m[1]) : 0;
+        }).filter(Boolean)
+    """
+
+    async def peek_mids() -> list:
+        try:
+            return await page.evaluate(mids_js) or []
+        except Exception:
+            return []
+
+    async def wheel(info: dict, delta: int) -> None:
+        try:
+            await page.mouse.move(info["x"], info["y"])
+            await page.mouse.wheel(0, delta)
+        except Exception:
+            pass
+
+    async def fast_seek() -> bool:
+        """Scroll up in big steps WITHOUT collecting anything until the rendered
+        window reaches the end of the requested range, then back off so the
+        window is entirely newer than it. Returns False if anything looks off,
+        in which case the caller falls back to the plain gradual scroll."""
+        mids = await peek_mids()
+        if not mids or min(mids) <= hi_ms:
+            return True  # range end is already on screen — nothing to skip
+        status("Fast-forwarding to the requested date range…")
+        prev_lo = min(mids)
+        stale = 0
+        reached = False
+        for i in range(1500):
+            info = await page.evaluate(pane_js, None)
+            if not info:
+                return False
+            step = max(600, int(info["c"] * 3))
+            await wheel(info, -step)
+            lo = prev_lo
+            for _ in range(12):  # poll up to ~3.6 s for Teams to render/load
+                await asyncio.sleep(0.3)
+                mids = await peek_mids()
+                if mids and min(mids) < prev_lo:
+                    lo = min(mids)
+                    break
+            else:
+                await page.evaluate(pane_js, -step)  # wheel ignored → scroll directly
+                await asyncio.sleep(0.6)
+                mids = await peek_mids()
+                if mids and min(mids) < prev_lo:
+                    lo = min(mids)
+            if lo < prev_lo:
+                stale = 0
+                prev_lo = lo
+                if lo <= hi_ms:
+                    reached = True
+                    break
+            else:
+                stale += 1
+                if stale >= 5:
+                    return False
+                await asyncio.sleep(1.5)  # top of what's loaded: let older pages arrive
+            if i % 10 == 9:
+                status(f"Fast-forwarding… now at {_fmt_time(_ts_from_mid(int(prev_lo)))}")
+        if not reached:
+            return False
+        # Back off until the window holds only messages newer than the range
+        # end, so the gradual pass below covers every message from there down.
+        unchanged = 0
+        for _ in range(120):
+            mids = await peek_mids()
+            if mids and min(mids) > hi_ms:
+                return True
+            info = await page.evaluate(pane_js, None)
+            if not info:
+                return False
+            await wheel(info, max(300, int(info["c"] * 0.8)))
+            await asyncio.sleep(0.6)
+            mids2 = await peek_mids()
+            unchanged = unchanged + 1 if mids2 == mids else 0
+            if unchanged >= 3:
+                return False
+        return False
+
     await grab()
+    await page.evaluate(pane_js, "bottom")
+    await asyncio.sleep(1.0)
+    if end_dt is not None and not await fast_seek():
+        status("Fast-forward unavailable — scrolling through history normally…")
+        await page.evaluate(pane_js, "bottom")
+        await asyncio.sleep(1.0)
+    seen = await grab()
     stale = 0
     prev_count = len(collected)
-    prev_earliest = min((m["ts"] for m in collected.values() if m["ts"]), default="")
-    for i in range(300):
-        height_before = await page.evaluate(
-            """
-            () => {
-                const cands = [
-                    document.querySelector('[data-tid="message-pane-list-viewport"]'),
-                    document.querySelector('[data-tid="message-pane-list-runway"]'),
-                    document.querySelector('[data-tid="message-pane-body"]'),
-                ].filter(Boolean);
-                let sc = cands[0];
-                if (!sc) {
-                    const m = document.querySelector('[data-tid="chat-pane-message"]');
-                    sc = m ? m.parentElement : null;
-                    while (sc && sc.scrollHeight <= sc.clientHeight) sc = sc.parentElement;
-                }
-                if (!sc) return 0;
-                sc.scrollTop = 0;            // jump to top → triggers loading older
-                return sc.scrollHeight;
-            }
-            """
-        )
-        await asyncio.sleep(1.3)
-        await grab()
-        height_after = await page.evaluate(
-            """
-            () => {
-                const cands = [
-                    document.querySelector('[data-tid="message-pane-list-viewport"]'),
-                    document.querySelector('[data-tid="message-pane-list-runway"]'),
-                    document.querySelector('[data-tid="message-pane-body"]'),
-                ].filter(Boolean);
-                let sc = cands[0];
-                if (!sc) {
-                    const m = document.querySelector('[data-tid="chat-pane-message"]');
-                    sc = m ? m.parentElement : null;
-                    while (sc && sc.scrollHeight <= sc.clientHeight) sc = sc.parentElement;
-                }
-                return sc ? sc.scrollHeight : 0;
-            }
-            """
-        )
-        cur_count = len(collected)
-        cur_earliest = min((m["ts"] for m in collected.values() if m["ts"]), default="")
+    prev_win_earliest = min(seen) if seen else ""
+    prev_top = None
+    prev_h = None
+    # More patience when a start bound is set: older pages can take a while to
+    # arrive, and stopping early silently yields an empty export.
+    max_stale = 8
+    for i in range(1500):
+        info = await page.evaluate(pane_js, None)
+        if not info:
+            break
+        step = max(200, int(info["c"] * 0.6))
+        before_mids = await peek_mids()
+        await wheel(info, -step)
+        # Wait for the window to change (new messages rendered), but not blindly
+        # for a fixed time: fast when Teams is quick, patient when it's slow.
+        await asyncio.sleep(0.3)
+        for _ in range(5):
+            if await peek_mids() != before_mids:
+                break
+            await asyncio.sleep(0.15)
+        await asyncio.sleep(0.2)
+        info2 = await page.evaluate(pane_js, None)
+        if info2 and info2["top"] == info["top"] and info2["h"] == info["h"] and info2["top"] > 0:
+            # The wheel didn't move the pane — scroll it directly instead.
+            info2 = await page.evaluate(pane_js, -step) or info2
+            await asyncio.sleep(0.5)
+        seen = await grab()
+        win_earliest = min(seen) if seen else prev_win_earliest
+        win_latest = max(seen) if seen else ""
+
+        # Reached the requested start: the window now shows messages older than
+        # the bound, so everything newer has been rendered along the way.
+        if stop_dt is not None and win_earliest:
+            wdt = _msg_dt(win_earliest)
+            if wdt is not None and wdt < stop_dt:
+                break
+
+        cur_top = info2["top"] if info2 else None
+        cur_h = info2["h"] if info2 else None
         progressed = (
-            cur_count > prev_count
-            or (cur_earliest and (not prev_earliest or cur_earliest < prev_earliest))
-            or height_after > height_before
+            len(collected) > prev_count
+            or (win_earliest and (not prev_win_earliest or win_earliest < prev_win_earliest))
+            or cur_top != prev_top
+            or cur_h != prev_h
         )
+        prev_count = len(collected)
+        prev_win_earliest = win_earliest
+        prev_top, prev_h = cur_top, cur_h
         if progressed:
             stale = 0
         else:
             stale += 1
-            if stale >= 6:
+            if stale >= max_stale:
                 break
-        prev_count = cur_count
-        prev_earliest = cur_earliest
-        # Early stop: once we've scrolled past the requested start time, all
-        # newer messages are already loaded — no need to crawl older history.
-        if stop_dt is not None:
-            earliest = min(
-                (m["ts"] for m in collected.values() if m["ts"]),
-                default="",
+            # At the top of what's loaded: give Teams time to fetch older pages.
+            await asyncio.sleep(2.0)
+        if i % 5 == 4:
+            status(
+                f"Scrolling… {len(collected)} messages captured "
+                f"(window {_fmt_time(win_earliest) or '?'} → {_fmt_time(win_latest) or '?'})"
             )
-            edt = _msg_dt(earliest)
-            if edt is not None and edt < stop_dt:
-                break
-        if i % 10 == 9:
-            status(f"Loaded {len(collected)} messages so far…")
-
-    # Settle pass: we only ever jumped to the TOP to load history, so most inline
-    # images further down are still lazy placeholders. Scroll the whole thread
-    # through the viewport once so every image intersects and loads, grabbing as
-    # we go (grab() waits for load, then fetches the freshly-decoded bytes).
-    try:
-        n_steps = await page.evaluate(
-            """
-            () => {
-                const cands = [
-                    document.querySelector('[data-tid="message-pane-list-viewport"]'),
-                    document.querySelector('[data-tid="message-pane-list-runway"]'),
-                    document.querySelector('[data-tid="message-pane-body"]'),
-                ].filter(Boolean);
-                const sc = cands[0];
-                if (!sc || !sc.clientHeight) return 0;
-                sc.scrollTop = 0;
-                return Math.ceil(sc.scrollHeight / sc.clientHeight) + 1;
-            }
-            """
-        )
-    except Exception:
-        n_steps = 0
-    for s in range(min(int(n_steps or 0), 60)):
-        await page.evaluate(
-            """
-            (step) => {
-                const cands = [
-                    document.querySelector('[data-tid="message-pane-list-viewport"]'),
-                    document.querySelector('[data-tid="message-pane-list-runway"]'),
-                    document.querySelector('[data-tid="message-pane-body"]'),
-                ].filter(Boolean);
-                const sc = cands[0];
-                if (sc) sc.scrollTop = Math.round(sc.clientHeight * 0.85 * step);
-            }
-            """,
-            s,
-        )
-        await asyncio.sleep(0.5)
-        await grab()
 
     msgs = sorted(collected.values(), key=lambda m: (m["ts"] or "", m["_o"]))
     for m in msgs:
@@ -1073,12 +1175,25 @@ async def export_chat(chat_id: str, chat_name: str, output_path: str,
                 return
 
             status("Loading message history (scrolling up)…")
-            messages = await _scrape_messages(page, stop_before=start_date)
+            messages = await _scrape_messages(page, stop_before=start_date, end_before=end_date)
             if not messages:
                 error("No messages found in this chat.")
                 return
 
-            messages = _filter_by_date(messages, start_date, end_date)
+            loaded = messages
+            per_day: dict[str, int] = {}
+            for m in loaded:
+                d = _msg_date(m.get("ts", "")) or "unknown"
+                per_day[d] = per_day.get(d, 0) + 1
+            status("Loaded per day: " + ", ".join(f"{d[5:]}:{n}" for d, n in sorted(per_day.items())))
+            messages = _filter_by_date(loaded, start_date, end_date)
+            if not messages:
+                stamps = sorted(m["ts"] for m in loaded if m.get("ts"))
+                if stamps:
+                    status(
+                        f"⚠ 0 messages in range; loaded {len(loaded)} messages spanning "
+                        f"{_fmt_time(stamps[0])} → {_fmt_time(stamps[-1])} (see per-day counts above)."
+                    )
             status(f"Collected {len(messages)} messages, writing {fmt.upper()}…")
 
             if fmt == "html":

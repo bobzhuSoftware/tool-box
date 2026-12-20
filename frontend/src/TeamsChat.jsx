@@ -11,6 +11,7 @@ function TeamsChat({ token, onAuthError }) {
   const [startDate, setStartDate] = useState('')
   const [endDate, setEndDate] = useState('')
   const [exportFormat, setExportFormat] = useState('html')
+  const [downloads, setDownloads] = useState([])
   const { progressLog, logContainerRef, addLog, loading, streamSSE, readSSEStream } = useSSEStream()
 
   // Advanced settings: selector config & diagnose
@@ -84,9 +85,9 @@ function TeamsChat({ token, onAuthError }) {
   const handleExport = async () => {
     if (selectedChats.length === 0) return
     setExporting(true)
+    setDownloads([])
 
-    for (const chat of selectedChats) {
-      addLog({ type: 'status', message: `正在导出: ${chat.name}...` })
+    for (const chat of selectedChats) {      addLog({ type: 'status', message: `正在导出: ${chat.name}...` })
 
       try {
         const res = await fetch('/api/teams-chat/export/stream', {
@@ -110,8 +111,7 @@ function TeamsChat({ token, onAuthError }) {
         await readSSEStream(res, (event) => {
           if (event.type === 'done') {
             addLog({ type: 'done', message: `✓ ${chat.name}: 导出完成 (${event.count} 条消息)` })
-            const authParam = token ? `?token=${encodeURIComponent(token)}` : ''
-            window.open(`/api/teams-chat/download/${event.job_id}${authParam}`, '_blank')
+            setDownloads((prev) => [...prev, { jobId: event.job_id, name: chat.name, count: event.count, format: exportFormat }])
           } else if (event.type === 'error') {
             addLog({ type: 'error', message: `${chat.name}: ${event.message}` })
           } else {
@@ -424,6 +424,22 @@ function TeamsChat({ token, onAuthError }) {
           >
             {exporting ? '导出中...' : `导出选中的 ${selectedChats.length} 个聊天${startDate || endDate ? '（含时间范围）' : ''}`}
           </button>
+
+          {downloads.length > 0 && (
+            <div style={{ marginTop: '0.75rem', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+              {downloads.map((d) => (
+                <a
+                  key={d.jobId}
+                  className="btn"
+                  href={`/api/teams-chat/download/${d.jobId}${token ? `?token=${encodeURIComponent(token)}` : ''}`}
+                  download
+                  style={{ display: 'block', textAlign: 'center', padding: '0.6rem 1rem', borderRadius: '8px', background: d.count > 0 ? '#16a34a' : '#9ca3af', color: '#fff', textDecoration: 'none', fontWeight: 600 }}
+                >
+                  ⬇ 下载 {d.name}（{d.count} 条，{String(d.format).toUpperCase()}）{d.count === 0 ? ' — 无消息' : ''}
+                </a>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
